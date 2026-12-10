@@ -1,0 +1,98 @@
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import discord_bot
+import gui
+import roblox_updater
+import watchdog
+
+
+class TestRobloxUpdater(unittest.TestCase):
+    def test_parse_manifest(self):
+        sample = (
+            "v0\n"
+            "RobloxApp.zip\n"
+            "2244677170700e59cd4807371a2fb96b\n"
+            "142897635\n"
+            "180424235\n"
+            "shaders.zip\n"
+            "abcdef0123456789abcdef0123456789\n"
+            "1234\n"
+            "5678\n"
+        )
+        pkgs = roblox_updater._parse_manifest(sample)
+        self.assertEqual(
+            pkgs,
+            [
+                ("RobloxApp.zip", "2244677170700e59cd4807371a2fb96b"),
+                ("shaders.zip", "abcdef0123456789abcdef0123456789"),
+            ],
+        )
+
+    def test_is_safe_roblox_dir(self):
+        self.assertFalse(roblox_updater._is_safe_roblox_dir(Path("C:\\")))
+        self.assertFalse(roblox_updater._is_safe_roblox_dir(Path("C:\\Windows")))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            # Empty dedicated directory is safe
+            self.assertTrue(roblox_updater._is_safe_roblox_dir(p))
+            # Directory with random non-Roblox file is NOT safe
+            (p / "notes.txt").write_text("hi", encoding="utf-8")
+            self.assertFalse(roblox_updater._is_safe_roblox_dir(p))
+            # Directory containing AppSettings.xml is safe
+            (p / "AppSettings.xml").write_text("<Settings/>", encoding="utf-8")
+            self.assertTrue(roblox_updater._is_safe_roblox_dir(p))
+
+
+class TestVisionAndGrid(unittest.TestCase):
+    def test_find_vn_popup_close_pos_ignores_white_titlebar(self):
+        # 1920x1080 dark screen with white 30px titlebar + centered 600px white popup + dark X at (690, 62)
+        img = Image.new("RGB", (1920, 1080), (60, 60, 60))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, 1919, 30], fill=(255, 255, 255))  # Windows titlebar
+        d.rectangle([660, 38, 1260, 1000], fill=(255, 255, 255))  # Centered popup
+        d.line([(682, 54), (698, 70)], fill=(20, 20, 20), width=3)  # Dark X icon
+        d.line([(682, 70), (698, 54)], fill=(20, 20, 20), width=3)
+
+        pos = watchdog.find_vn_popup_close_pos(img)
+        self.assertIsNotNone(pos)
+        cx, cy = pos
+        self.assertAlmostEqual(cx, 690, delta=4)
+        self.assertAlmostEqual(cy, 62, delta=4)
+
+    def test_draw_coordinate_grid(self):
+        src = Image.new("RGB", (800, 600), (20, 20, 30))
+        out = discord_bot.draw_coordinate_grid(src, step=200)
+        self.assertEqual(out.size, (800, 600))
+        self.assertEqual(out.mode, "RGB")
+
+
+class TestTimerSpec(unittest.TestCase):
+    def test_parse_minutes(self):
+        secs, desc = gui.WatchdogGUI.parse_timer_spec(None, "45")
+        self.assertEqual(secs, 45 * 60)
+        self.assertIn("45", desc)
+
+    def test_parse_clock_time(self):
+        secs, desc = gui.WatchdogGUI.parse_timer_spec(None, "07:30")
+        self.assertGreaterEqual(secs, 30)
+        self.assertLessEqual(secs, 24 * 3600)
+        self.assertIn("07:30", desc)
+
+    def test_parse_invalid(self):
+        with self.assertRaises(ValueError):
+            gui.WatchdogGUI.parse_timer_spec(None, "0")
+        with self.assertRaises(ValueError):
+            gui.WatchdogGUI.parse_timer_spec(None, "25:99")
+
+
+if __name__ == "__main__":
+    unittest.main()

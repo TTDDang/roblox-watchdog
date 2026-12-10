@@ -1,0 +1,1376 @@
+from datetime import datetime, timedelta
+import logging
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog
+
+import customtkinter as ctk
+from PIL import Image, ImageDraw
+import pystray
+
+import discord_bot
+import roblox_updater
+import watchdog
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+# Palette
+BG = "#0d0f15"
+SIDEBAR_BG = "#12151f"
+CARD = "#181c28"
+INPUT_BG = "#222738"
+BORDER = "#2a3146"
+FG = "#f3f4f6"
+MUTED = "#94a3b8"
+ACCENT = "#6366f1"
+ACCENT_HOVER = "#4f46e5"
+GREEN = "#22c55e"
+GREEN_HOVER = "#16a34a"
+GREEN_BG = "#063b1f"
+AMBER = "#f59e0b"
+AMBER_HOVER = "#d97706"
+AMBER_BG = "#452305"
+RED = "#ef4444"
+RED_HOVER = "#dc2626"
+
+
+class QueueLogHandler(logging.Handler):
+    def __init__(self, log_queue: queue.Queue):
+        super().__init__()
+        self.log_queue = log_queue
+        self.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.log_queue.put((record.levelname, self.format(record)))
+
+
+class WatchdogGUI:
+    def __init__(self, root: ctk.CTk) -> None:
+        self.root = root
+        self.root.title("Roblox Watchdog • Pro Control")
+        self.root.geometry("960x660")
+        self.root.minsize(860, 580)
+        self.root.configure(fg_color=BG)
+
+        self.stop_event: threading.Event | None = None
+        self.force_recover_event: threading.Event | None = None
+        self.worker_thread: threading.Thread | None = None
+        self.start_ts: float | None = None
+        self.recovery_count = 0
+        self.roblox_version = "—"
+        self.shutdown_target_ts: float | None = None
+        self.shutdown_total_secs: int = 0
+        self.shutdown_mode_label: str = ""
+        self.custom_timer: threading.Timer | None = None
+        self.log_queue: queue.Queue = queue.Queue()
+        self.discord_ctrl = discord_bot.DiscordController(self)
+        self.tray_icon = None
+
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
+        self.pages: dict[str, ctk.CTkFrame] = {}
+
+        logger = watchdog.setup_logging()
+        logger.addHandler(QueueLogHandler(self.log_queue))
+
+        self._build_ui()
+        self._load_cfg_to_ui()
+        self._select_page("dashboard")
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._poll_logs()
+        self._tick_ui()
+        self._maybe_autostart_bot()
+        if self.auto_start_var.get():
+            self.root.after(600, self._toggle_watchdog)
+        if "--minimized" in sys.argv or self.start_minimized_var.get():
+            self.root.after(250, self._hide_to_tray)
+
+    # ── LAYOUT ───────────────────────────────────────────────────
+    def _build_ui(self) -> None:
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+
+        # Left Sidebar
+        self.sidebar = ctk.CTkFrame(self.root, width=220, corner_radius=0, fg_color=SIDEBAR_BG)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.grid_propagate(False)
+
+        brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        brand.pack(fill="x", padx=18, pady=(20, 12))
+        ctk.CTkLabel(
+            brand, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 20, "bold"), text_color=FG
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            brand, text="Roblox Auto-Guard & Remote", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
+        ).pack(anchor="w")
+
+        # Status Pills
+        pills = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        pills.pack(fill="x", padx=16, pady=(0, 16))
+        self.status_lbl = ctk.CTkLabel(
+            pills, text="● ĐÃ DỪNG", font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=28
+        )
+        self.status_lbl.pack(fill="x", pady=(0, 6))
+        self.bot_badge = ctk.CTkLabel(
+            pills, text="🤖 Bot: Offline", font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=26
+        )
+        self.bot_badge.pack(fill="x")
+
+        # Navigation
+        nav_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        nav_frame.pack(fill="x", padx=12, pady=(4, 12))
+        for key, text in (
+            ("dashboard", "📊   Tổng quan & Log"),
+            ("timer", "⏰   Hẹn giờ tắt máy"),
+            ("settings", "⚙️   Cấu hình & Hồ sơ"),
+            ("discord", "🤖   Discord Remote"),
+        ):
+            btn = ctk.CTkButton(
+                nav_frame,
+                text=text,
+                anchor="w",
+                height=38,
+                corner_radius=10,
+                font=ctk.CTkFont("Segoe UI", 13, "bold"),
+                fg_color="transparent",
+                hover_color=INPUT_BG,
+                text_color=MUTED,
+                command=lambda k=key: self._select_page(k),
+            )
+            btn.pack(fill="x", pady=3)
+            self.nav_buttons[key] = btn
+
+        # Bottom Controls in Sidebar
+        bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        bottom.pack(side="bottom", fill="x", padx=14, pady=16)
+
+        self.topmost_var = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(
+            bottom,
+            text="Luôn nổi (Topmost)",
+            variable=self.topmost_var,
+            command=lambda: self.root.attributes("-topmost", self.topmost_var.get()),
+            font=ctk.CTkFont("Segoe UI", 11),
+            text_color=MUTED,
+            progress_color=ACCENT,
+        ).pack(anchor="w", pady=(0, 12))
+
+        self.toggle_btn = ctk.CTkButton(
+            bottom,
+            text="▶  Bắt đầu giám sát",
+            command=self._toggle_watchdog,
+            height=40,
+            corner_radius=10,
+            font=ctk.CTkFont("Segoe UI", 13, "bold"),
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            text_color="#052e16",
+        )
+        self.toggle_btn.pack(fill="x", pady=(0, 8))
+
+        self.recover_btn = ctk.CTkButton(
+            bottom,
+            text="🔄  Khôi phục ngay",
+            command=self._trigger_recover,
+            height=34,
+            corner_radius=10,
+            font=ctk.CTkFont("Segoe UI", 12),
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            state="disabled",
+        )
+        self.recover_btn.pack(fill="x", pady=(0, 6))
+
+        ctk.CTkButton(
+            bottom,
+            text="📥  Ẩn xuống khay",
+            command=self._hide_to_tray,
+            height=34,
+            corner_radius=10,
+            font=ctk.CTkFont("Segoe UI", 12),
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+        ).pack(fill="x", pady=(0, 6))
+
+        ctk.CTkButton(
+            bottom,
+            text="🔁  Khởi động lại app",
+            command=self._restart_app,
+            height=34,
+            corner_radius=10,
+            font=ctk.CTkFont("Segoe UI", 12),
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+        ).pack(fill="x", pady=(0, 6))
+
+        ctk.CTkButton(
+            bottom,
+            text="🚨  Khẩn cấp (Tắt hết)",
+            command=self._emergency_exit,
+            height=36,
+            corner_radius=10,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            text_color="#fecaca",
+        ).pack(fill="x")
+
+        # Main Content Container
+        self.main_area = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        self.main_area.grid(row=0, column=1, sticky="nsew", padx=18, pady=16)
+        self.main_area.grid_columnconfigure(0, weight=1)
+        self.main_area.grid_rowconfigure(0, weight=1)
+
+        self._build_dashboard_page()
+        self._build_timer_page()
+        self._build_settings_page()
+        self._build_discord_page()
+
+    def _select_page(self, key: str) -> None:
+        for k, page in self.pages.items():
+            if k == key:
+                page.grid(row=0, column=0, sticky="nsew")
+                self.nav_buttons[k].configure(fg_color=ACCENT, text_color="#ffffff", hover_color=ACCENT_HOVER)
+            else:
+                page.grid_forget()
+                self.nav_buttons[k].configure(fg_color="transparent", text_color=MUTED, hover_color=INPUT_BG)
+
+    # ── PAGE 1: DASHBOARD & LOGS ─────────────────────────────────
+    def _build_dashboard_page(self) -> None:
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        self.pages["dashboard"] = page
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(2, weight=1)
+
+        # 4 Rounded KPI Cards
+        kpi_row = ctk.CTkFrame(page, fg_color="transparent")
+        kpi_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        for i in range(4):
+            kpi_row.grid_columnconfigure(i, weight=1, uniform="kpi")
+
+        self.kpi_roblox_val = self._make_kpi_card(kpi_row, 0, "🎮 ROBLOX", "—", "Ver: —")
+        self.kpi_tool_val = self._make_kpi_card(kpi_row, 1, "🔧 TOOL RIÊNG", "—", "Companion App")
+        self.kpi_uptime_val = self._make_kpi_card(kpi_row, 2, "⏱️ UPTIME", "00:00:00", "Hồi phục: 0 lần")
+        self.kpi_sys_val = self._make_kpi_card(kpi_row, 3, "🧠 RAM & HẸN GIỜ", "—", "Chưa hẹn giờ")
+
+        # Log Header Bar
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(
+            bar, text="Nhật ký hoạt động trực tiếp", font=ctk.CTkFont("Segoe UI", 14, "bold"), text_color=FG
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            bar, text="🧹 Xóa log", width=86, height=28, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
+            command=lambda: self.log_box.delete("1.0", "end"),
+        ).pack(side="right")
+        ctk.CTkButton(
+            bar, text="📋 Copy log", width=90, height=28, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
+            command=self._copy_logs,
+        ).pack(side="right", padx=(0, 6))
+        ctk.CTkButton(
+            bar, text="📁 Mở Captures", width=110, height=28, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
+            command=self._open_captures,
+        ).pack(side="right", padx=(0, 6))
+
+        # Log Box
+        self.log_box = ctk.CTkTextbox(
+            page,
+            fg_color="#0a0c10",
+            text_color="#e2e8f0",
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
+            font=ctk.CTkFont("Consolas", 12),
+            wrap="word",
+        )
+        self.log_box.grid(row=2, column=0, sticky="nsew")
+        self.log_box._textbox.tag_config("INFO", foreground="#cbd5e1")
+        self.log_box._textbox.tag_config("WARNING", foreground=AMBER)
+        self.log_box._textbox.tag_config("ERROR", foreground=RED)
+
+    def _make_kpi_card(
+        self, parent: ctk.CTkFrame, col: int, title: str, main_text: str, sub_text: str
+    ) -> tuple[ctk.CTkLabel, ctk.CTkLabel]:
+        pad = (0, 10) if col < 3 else (0, 0)
+        card = ctk.CTkFrame(parent, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        card.grid(row=0, column=col, sticky="ew", padx=pad)
+        ctk.CTkLabel(card, text=title, font=ctk.CTkFont("Segoe UI", 10, "bold"), text_color=MUTED).pack(
+            anchor="w", padx=14, pady=(10, 0)
+        )
+        main_lbl = ctk.CTkLabel(card, text=main_text, font=ctk.CTkFont("Segoe UI", 16, "bold"), text_color=FG)
+        main_lbl.pack(anchor="w", padx=14, pady=(2, 0))
+        sub_lbl = ctk.CTkLabel(card, text=sub_text, font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED)
+        sub_lbl.pack(anchor="w", padx=14, pady=(0, 10))
+        return main_lbl, sub_lbl
+
+    # ── PAGE 2: SHUTDOWN TIMER ───────────────────────────────────
+    def _build_timer_page(self) -> None:
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        self.pages["timer"] = page
+
+        ctk.CTkLabel(
+            page, text="⏰ Hẹn giờ tắt máy & dừng game", font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
+        ).pack(anchor="w", pady=(0, 12))
+
+        # Hero Card
+        hero = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
+        hero.pack(fill="x", pady=(0, 14))
+        self.timer_big_lbl = ctk.CTkLabel(
+            hero, text="00:00:00", font=ctk.CTkFont("Segoe UI", 38, "bold"), text_color=MUTED
+        )
+        self.timer_big_lbl.pack(anchor="w", padx=22, pady=(16, 0))
+        self.timer_sub_lbl = ctk.CTkLabel(
+            hero, text="Chưa có lịch hẹn giờ nào đang chạy.", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
+        )
+        self.timer_sub_lbl.pack(anchor="w", padx=22, pady=(2, 10))
+        self.timer_progress = ctk.CTkProgressBar(
+            hero, height=10, corner_radius=5, fg_color=INPUT_BG, progress_color=AMBER
+        )
+        self.timer_progress.set(0)
+        self.timer_progress.pack(fill="x", padx=22, pady=(0, 18))
+
+        # Config Card
+        cfg_box = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
+        cfg_box.pack(fill="x", pady=(0, 14))
+
+        self.timer_input_type = tk.StringVar(value="⏳ Đếm ngược")
+        mode_seg = ctk.CTkSegmentedButton(
+            cfg_box,
+            values=["⏳ Đếm ngược", "🕐 Mốc giờ (HH:MM)"],
+            variable=self.timer_input_type,
+            command=self._switch_timer_input_mode,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            selected_color=ACCENT,
+            selected_hover_color=ACCENT_HOVER,
+            fg_color=INPUT_BG,
+        )
+        mode_seg.pack(fill="x", padx=18, pady=(16, 12))
+
+        # Countdown Frame
+        self.cd_frame = ctk.CTkFrame(cfg_box, fg_color="transparent")
+        self.cd_hours_var = tk.StringVar(value="1")
+        self.cd_mins_var = tk.StringVar(value="0")
+        ctk.CTkLabel(self.cd_frame, text="Giờ:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(self.cd_frame, textvariable=self.cd_hours_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(6, 12)
+        )
+        ctk.CTkLabel(self.cd_frame, text="Phút:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(self.cd_frame, textvariable=self.cd_mins_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(6, 16)
+        )
+        for lbl, h, m in (("15p", 0, 15), ("30p", 0, 30), ("1h", 1, 0), ("2h", 2, 0), ("4h", 4, 0), ("6h", 6, 0)):
+            ctk.CTkButton(
+                self.cd_frame, text=lbl, width=44, height=28, corner_radius=8,
+                fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
+                command=lambda hh=h, mm=m: (self.cd_hours_var.set(str(hh)), self.cd_mins_var.set(str(mm))),
+            ).pack(side="left", padx=3)
+
+        # Clock Frame
+        self.clk_frame = ctk.CTkFrame(cfg_box, fg_color="transparent")
+        self.clk_hours_var = tk.StringVar(value="07")
+        self.clk_mins_var = tk.StringVar(value="00")
+        ctk.CTkLabel(self.clk_frame, text="Đúng lúc:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(self.clk_frame, textvariable=self.clk_hours_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(8, 4)
+        )
+        ctk.CTkLabel(self.clk_frame, text=":", font=ctk.CTkFont("Segoe UI", 14, "bold")).pack(side="left", padx=2)
+        ctk.CTkEntry(self.clk_frame, textvariable=self.clk_mins_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(4, 16)
+        )
+        for lbl, hh, mm in (("06:00", "06", "00"), ("07:00", "07", "00"), ("08:00", "08", "00"), ("23:00", "23", "00")):
+            ctk.CTkButton(
+                self.clk_frame, text=lbl, width=54, height=28, corner_radius=8,
+                fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
+                command=lambda h=hh, m=mm: (self.clk_hours_var.set(h), self.clk_mins_var.set(m)),
+            ).pack(side="left", padx=3)
+
+        self.cd_frame.pack(fill="x", padx=18, pady=(0, 14))
+
+        # Action Mode Segmented Button
+        ctk.CTkLabel(cfg_box, text="Hành động khi đến giờ:", font=ctk.CTkFont("Segoe UI", 12, "bold"), text_color=MUTED).pack(
+            anchor="w", padx=18, pady=(0, 6)
+        )
+        self.timer_action_label = tk.StringVar(value="🔌 Tắt PC")
+        ctk.CTkSegmentedButton(
+            cfg_box,
+            values=["🔌 Tắt PC", "🔁 Restart PC", "🎮 Chỉ tắt Game & Tool"],
+            variable=self.timer_action_label,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            selected_color=AMBER,
+            selected_hover_color=AMBER_HOVER,
+            text_color=FG,
+            fg_color=INPUT_BG,
+        ).pack(fill="x", padx=18, pady=(0, 16))
+
+        # Bottom Buttons
+        act = ctk.CTkFrame(page, fg_color="transparent")
+        act.pack(fill="x")
+        ctk.CTkButton(
+            act, text="⏰  Bắt đầu hẹn giờ", command=self._set_shutdown_timer_from_ui,
+            height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
+            fg_color=AMBER, hover_color=AMBER_HOVER, text_color="#451a03",
+        ).pack(side="left")
+        ctk.CTkButton(
+            act, text="🛑  Hủy hẹn giờ", command=self.cancel_shutdown_timer,
+            height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13),
+            fg_color=INPUT_BG, hover_color=BORDER,
+        ).pack(side="left", padx=10)
+        self.notify_timer_discord_var = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            act, text="📢 Báo qua Discord Webhook", variable=self.notify_timer_discord_var,
+            font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED, progress_color=ACCENT,
+        ).pack(side="right")
+
+    def _switch_timer_input_mode(self, choice: str) -> None:
+        if choice.startswith("🕐"):
+            self.cd_frame.pack_forget()
+            self.clk_frame.pack(fill="x", padx=18, pady=(0, 14), before=self.cd_frame.master.winfo_children()[-2])
+        else:
+            self.clk_frame.pack_forget()
+            self.cd_frame.pack(fill="x", padx=18, pady=(0, 14), before=self.cd_frame.master.winfo_children()[-2])
+
+    # ── PAGE 3: SETTINGS & PROFILES ──────────────────────────────
+    def _build_settings_page(self) -> None:
+        page = ctk.CTkScrollableFrame(self.main_area, fg_color="transparent")
+        self.pages["settings"] = page
+
+        # Profile Card
+        p_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        p_card.pack(fill="x", pady=(0, 12))
+        p_in = ctk.CTkFrame(p_card, fg_color="transparent")
+        p_in.pack(fill="x", padx=14, pady=12)
+        ctk.CTkLabel(p_in, text="🎮 Hồ sơ game:", font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left")
+        self.profile_var = tk.StringVar(value="Anime Adventures")
+        self.profile_combo = ctk.CTkComboBox(
+            p_in, variable=self.profile_var, values=["Anime Adventures"], width=210,
+            fg_color=INPUT_BG, border_color=BORDER, button_color=ACCENT, command=self._on_profile_selected,
+        )
+        self.profile_combo.pack(side="left", padx=10)
+        ctk.CTkButton(
+            p_in, text="➕ Lưu Profile", width=105, height=30, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._save_as_profile,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            p_in, text="🗑️ Xóa", width=70, height=30, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, command=self._delete_profile,
+        ).pack(side="left")
+
+        # Roblox Standalone Version Downloader Card
+        upd_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        upd_card.pack(fill="x", pady=(0, 12))
+        u_top = ctk.CTkFrame(upd_card, fg_color="transparent")
+        u_top.pack(fill="x", padx=14, pady=(10, 6))
+        ctk.CTkLabel(u_top, text="⬇️ Tải Roblox Standalone (CDN chính chủ):", font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(
+            side="left"
+        )
+        self.local_ver_lbl = ctk.CTkLabel(
+            u_top, text="Bản trên máy: —", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
+        )
+        self.local_ver_lbl.pack(side="right")
+
+        u_row = ctk.CTkFrame(upd_card, fg_color="transparent")
+        u_row.pack(fill="x", padx=14, pady=(0, 8))
+        self.ver_choice_var = tk.StringVar(value="Đang tải danh sách...")
+        self.ver_combo = ctk.CTkComboBox(
+            u_row, variable=self.ver_choice_var, values=[], width=340,
+            fg_color=INPUT_BG, border_color=BORDER, button_color=ACCENT,
+        )
+        self.ver_combo.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            u_row, text="🔄", width=36, height=30, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, command=self._refresh_roblox_versions,
+        ).pack(side="left", padx=(0, 8))
+
+        self.dl_ver_btn = ctk.CTkButton(
+            u_row, text="⬇️ Tải & Cài bản này", height=30, corner_radius=8,
+            fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16",
+            font=ctk.CTkFont("Segoe UI", 12, "bold"), command=self._start_roblox_download,
+        )
+        self.dl_ver_btn.pack(side="left")
+
+        self.clean_old_ver_var = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            upd_card, text="🧹 Xóa sạch file phiên bản cũ trước khi giải nén (an toàn: chỉ xóa sau khi tải xong)",
+            variable=self.clean_old_ver_var, font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED, progress_color=ACCENT,
+        ).pack(anchor="w", padx=14, pady=(0, 6))
+
+        self.dl_status_lbl = ctk.CTkLabel(
+            upd_card, text="Chọn phiên bản từ mới nhất tới cũ nhất rồi bấm Tải & Cài.",
+            font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
+        )
+        self.dl_status_lbl.pack(anchor="w", padx=14, pady=(0, 4))
+        self.dl_progress = ctk.CTkProgressBar(
+            upd_card, height=8, corner_radius=4, fg_color=INPUT_BG, progress_color=GREEN
+        )
+        self.dl_progress.set(0)
+        self.dl_progress.pack(fill="x", padx=14, pady=(0, 12))
+        self._ver_entries: dict[str, str] = {}
+
+        # Paths & Coordinates Card
+        self.roblox_path_var = tk.StringVar()
+        self.app_path_var = tk.StringVar()
+        self.roblox_startup_var = tk.StringVar()
+        self.wait_game_var = tk.StringVar()
+        self.wait_attach_var = tk.StringVar()
+        self.interval_var = tk.StringVar()
+        self.hang_checks_var = tk.StringVar()
+        self.update_interval_var = tk.StringVar()
+        self.report_mins_var = tk.StringVar()
+        self.freeze_mins_var = tk.StringVar()
+        self.game_xy_var = tk.StringVar()
+        self.play_xy_var = tk.StringVar()
+
+        path_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        path_card.pack(fill="x", pady=(0, 12))
+        path_card.grid_columnconfigure(1, weight=1)
+
+        self._add_path_row(path_card, 0, "Roblox (.exe):", self.roblox_path_var)
+        self._add_path_row(path_card, 1, "Tool riêng (.exe):", self.app_path_var)
+
+        coord_row = ctk.CTkFrame(path_card, fg_color="transparent")
+        coord_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(6, 12))
+        for label, var in (("Chọn game (x,y):", self.game_xy_var), ("Nút Play (x,y):", self.play_xy_var)):
+            ctk.CTkLabel(coord_row, text=label, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+            ctk.CTkEntry(coord_row, textvariable=var, width=100, fg_color=INPUT_BG, border_color=BORDER).pack(
+                side="left", padx=(6, 4)
+            )
+            ctk.CTkButton(
+                coord_row, text="🎯 Chọn", width=70, height=28, corner_radius=8,
+                fg_color=INPUT_BG, hover_color=BORDER,
+                command=lambda v=var, lbl=label: self._pick_coordinate(v, lbl),
+            ).pack(side="left", padx=(0, 18))
+
+        # Timings Card
+        t_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        t_card.pack(fill="x", pady=(0, 12))
+        t_grid = ctk.CTkFrame(t_card, fg_color="transparent")
+        t_grid.pack(fill="x", padx=14, pady=12)
+        for idx, (label, var) in enumerate((
+            ("Đợi mở Roblox (s):", self.roblox_startup_var),
+            ("Đợi vào game (s):", self.wait_game_var),
+            ("Đợi Attach tool (s):", self.wait_attach_var),
+            ("Chu kỳ quét (s):", self.interval_var),
+            ("Ngưỡng đơ (lần):", self.hang_checks_var),
+            ("Check Update (s):", self.update_interval_var),
+            ("Báo cáo định kỳ (p):", self.report_mins_var),
+            ("Kẹt khung hình (p):", self.freeze_mins_var),
+        )):
+            r, c = divmod(idx, 3)
+            cell = ctk.CTkFrame(t_grid, fg_color="transparent")
+            cell.grid(row=r, column=c, sticky="w", padx=(0, 20), pady=4)
+            ctk.CTkLabel(cell, text=label, width=122, anchor="w", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED).pack(side="left")
+            ctk.CTkEntry(cell, textvariable=var, width=54, fg_color=INPUT_BG, border_color=BORDER).pack(side="left")
+
+        # Switches Card
+        sw_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        sw_card.pack(fill="x", pady=(0, 12))
+        sw_grid = ctk.CTkFrame(sw_card, fg_color="transparent")
+        sw_grid.pack(fill="x", padx=16, pady=12)
+
+        self.close_vn_var = tk.BooleanVar()
+        self.auto_attach_var = tk.BooleanVar()
+        self.check_log_var = tk.BooleanVar()
+        self.check_update_var = tk.BooleanVar()
+        self.wait_network_var = tk.BooleanVar()
+        self.webhook_img_var = tk.BooleanVar()
+        self.auto_start_var = tk.BooleanVar()
+        self.start_minimized_var = tk.BooleanVar()
+        self.win_startup_var = tk.BooleanVar()
+
+        switches = [
+            ("Tự đóng popup Roblox VN", self.close_vn_var),
+            ("Tự bấm Attach", self.auto_attach_var),
+            ("Quét log mất kết nối", self.check_log_var),
+            ("Tự tắt khi Roblox Update", self.check_update_var),
+            ("Chờ có mạng trước khi Rejoin", self.wait_network_var),
+            ("Gửi kèm ảnh lỗi qua Webhook", self.webhook_img_var),
+            ("Tự chạy giám sát khi mở app", self.auto_start_var),
+            ("Khởi động ẩn xuống Khay hệ thống", self.start_minimized_var),
+            ("Tự khởi động cùng Windows (không UAC)", self.win_startup_var),
+        ]
+        for idx, (text, var) in enumerate(switches):
+            ctk.CTkSwitch(
+                sw_grid, text=text, variable=var, font=ctk.CTkFont("Segoe UI", 12),
+                progress_color=ACCENT,
+            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 28), pady=5)
+
+        ctk.CTkButton(
+            page, text="💾  Lưu tất cả cấu hình", command=self._save_ui_to_cfg,
+            height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(anchor="w", pady=(2, 8))
+
+    # ── PAGE 4: DISCORD REMOTE ───────────────────────────────────
+    def _build_discord_page(self) -> None:
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        self.pages["discord"] = page
+
+        ctk.CTkLabel(
+            page, text="🤖 Điều khiển từ xa qua Discord", font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
+        ).pack(anchor="w", pady=(0, 12))
+
+        card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
+        card.pack(fill="x", pady=(0, 14))
+        card.grid_columnconfigure(1, weight=1)
+
+        self.webhook_var = tk.StringVar()
+        self.bot_token_var = tk.StringVar()
+        self.channel_id_var = tk.StringVar()
+        self.owner_id_var = tk.StringVar()
+        self._token_visible = False
+
+        ctk.CTkLabel(card, text="Discord Webhook:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=0, column=0, sticky="w", padx=(16, 8), pady=(14, 6)
+        )
+        ctk.CTkEntry(card, textvariable=self.webhook_var, fg_color=INPUT_BG, border_color=BORDER).grid(
+            row=0, column=1, sticky="ew", padx=6, pady=(14, 6)
+        )
+        ctk.CTkButton(
+            card, text="🔔 Test", width=76, height=30, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, command=self._test_webhook,
+        ).grid(row=0, column=2, padx=(6, 16), pady=(14, 6))
+
+        ctk.CTkLabel(card, text="Bot Token:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=1, column=0, sticky="w", padx=(16, 8), pady=6
+        )
+        self.token_entry = ctk.CTkEntry(card, textvariable=self.bot_token_var, show="*", fg_color=INPUT_BG, border_color=BORDER)
+        self.token_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+        ctk.CTkButton(
+            card, text="👁", width=76, height=30, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, command=self._toggle_token_visibility,
+        ).grid(row=1, column=2, padx=(6, 16), pady=6)
+
+        id_row = ctk.CTkFrame(card, fg_color="transparent")
+        id_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
+        for lbl, var in (("Channel ID:", self.channel_id_var), ("User ID (Chủ PC):", self.owner_id_var)):
+            ctk.CTkLabel(id_row, text=lbl, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+            ctk.CTkEntry(id_row, textvariable=var, width=200, fg_color=INPUT_BG, border_color=BORDER).pack(
+                side="left", padx=(8, 18)
+            )
+
+        act = ctk.CTkFrame(page, fg_color="transparent")
+        act.pack(fill="x", pady=(0, 14))
+        self.bot_btn = ctk.CTkButton(
+            act, text="🤖  Bật Bot", command=self._toggle_bot,
+            height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
+            fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16",
+        )
+        self.bot_btn.pack(side="left")
+        ctk.CTkButton(
+            act, text="📤  Gửi Panel mới", command=self._resend_panel,
+            height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 12),
+            fg_color=INPUT_BG, hover_color=BORDER,
+        ).pack(side="left", padx=10)
+        ctk.CTkButton(
+            act, text="💾  Lưu cấu hình", command=self._save_ui_to_cfg,
+            height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(side="left")
+
+        guide_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
+        guide_card.pack(fill="x")
+        guide = (
+            "Tính năng điều khiển từ xa trên Discord:\n"
+            "• Không gửi trùng Panel: Bot tự tìm Panel cũ để cập nhật tại chỗ; nếu bạn lỡ xóa thì tự gửi lại.\n"
+            "• Lệnh Slash: /panel (gọi bảng) • /click x y (click chuột từ xa) • /key <phím> (bấm space, esc, enter...)\n"
+            "• Menu thả xuống: 🖱️ Click/Phím từ xa • ⏰ Custom Shutdown • 🔒 Khóa PC • 🔌 Tắt PC • 🔁 Restart • 🧹 Dọn Captures."
+        )
+        ctk.CTkLabel(
+            guide_card, text=guide, justify="left", anchor="w", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
+        ).pack(fill="x", padx=16, pady=14)
+
+    # ── HELPERS ──────────────────────────────────────────────────
+    def _add_path_row(self, parent: ctk.CTkFrame, row: int, label: str, var: tk.StringVar) -> None:
+        pad_y = (12, 5) if row == 0 else (5, 5)
+        ctk.CTkLabel(parent, text=label, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=row, column=0, sticky="w", padx=(14, 8), pady=pad_y
+        )
+        ctk.CTkEntry(parent, textvariable=var, fg_color=INPUT_BG, border_color=BORDER).grid(
+            row=row, column=1, sticky="ew", padx=6, pady=pad_y
+        )
+        ctk.CTkButton(
+            parent, text="Chọn...", width=74, height=28, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER,
+            command=lambda v=var: self._browse_file(v),
+        ).grid(row=row, column=2, padx=(6, 14), pady=pad_y)
+
+    def _browse_file(self, var: tk.StringVar) -> None:
+        path = filedialog.askopenfilename(
+            filetypes=[("Executable / Script", "*.exe;*.py;*.bat;*.ahk"), ("All files", "*.*")]
+        )
+        if path:
+            var.set(path.replace("/", "\\"))
+
+    def _toggle_token_visibility(self) -> None:
+        self._token_visible = not self._token_visible
+        self.token_entry.configure(show="" if self._token_visible else "*")
+
+    def _copy_logs(self) -> None:
+        content = self.log_box.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        logging.getLogger("watchdog").info("Đã copy toàn bộ nhật ký vào Clipboard.")
+
+    def _pick_coordinate(self, var: tk.StringVar, label: str) -> None:
+        self.root.iconify()
+        overlay = tk.Toplevel(self.root)
+        overlay.attributes("-fullscreen", True)
+        overlay.attributes("-topmost", True)
+        overlay.attributes("-alpha", 0.25)
+        overlay.configure(bg="#000000", cursor="crosshair")
+
+        tk.Label(
+            overlay,
+            text=f"Click vào vị trí cho '{label.rstrip(':')}'  —  Nhấn ESC để hủy",
+            font=("Segoe UI", 13, "bold"),
+            bg="#18181b",
+            fg=GREEN,
+            padx=16,
+            pady=8,
+        ).place(relx=0.5, y=28, anchor="n")
+
+        def on_click(_event=None):
+            pt = watchdog.wintypes.POINT()
+            watchdog.user32.GetCursorPos(watchdog.ctypes.byref(pt))
+            var.set(f"{pt.x}, {pt.y}")
+            overlay.destroy()
+            self.root.deiconify()
+            logging.getLogger("watchdog").info(f"Đã lấy tọa độ {label.rstrip(':')}: ({pt.x}, {pt.y})")
+
+        def on_cancel(_event=None):
+            overlay.destroy()
+            self.root.deiconify()
+
+        overlay.bind("<Button-1>", on_click)
+        overlay.bind("<Escape>", on_cancel)
+        overlay.focus_force()
+
+    # ── CONFIG & PROFILES ────────────────────────────────────────
+    def _load_cfg_to_ui(self) -> None:
+        cfg = watchdog.load_config()
+        self.roblox_path_var.set(cfg.get("roblox_exe_path", ""))
+        self.app_path_var.set(cfg.get("my_app_path", ""))
+        self.roblox_startup_var.set(str(cfg.get("roblox_startup_wait_sec", 8)))
+        self.wait_game_var.set(str(cfg.get("wait_after_roblox_sec", 18)))
+        self.wait_attach_var.set(str(cfg.get("wait_after_app_launch_sec", 5)))
+        self.interval_var.set(str(cfg.get("check_interval_sec", 5)))
+        self.hang_checks_var.set(str(cfg.get("hang_threshold_checks", 3)))
+        self.update_interval_var.set(str(cfg.get("update_check_interval_sec", 60)))
+        self.report_mins_var.set(str(cfg.get("periodic_report_mins", 60)))
+        self.freeze_mins_var.set(str(cfg.get("freeze_detect_mins", 10)))
+        clicks = cfg.get("roblox_join_clicks") or []
+        if len(clicks) >= 1:
+            self.game_xy_var.set(f"{clicks[0].get('x', 192)}, {clicks[0].get('y', 945)}")
+        if len(clicks) >= 2:
+            self.play_xy_var.set(f"{clicks[1].get('x', 905)}, {clicks[1].get('y', 268)}")
+        self.close_vn_var.set(bool(cfg.get("close_vn_popup", True)))
+        self.auto_attach_var.set(bool(cfg.get("auto_click_attach", True)))
+        self.check_log_var.set(bool(cfg.get("check_roblox_disconnect_log", True)))
+        self.check_update_var.set(bool(cfg.get("check_roblox_update", True)))
+        self.wait_network_var.set(bool(cfg.get("wait_for_network", True)))
+        self.webhook_img_var.set(bool(cfg.get("webhook_attach_error_image", True)))
+        self.auto_start_var.set(bool(cfg.get("auto_start_watchdog", False)))
+        self.start_minimized_var.set(bool(cfg.get("start_minimized", False)))
+        self.win_startup_var.set(self._is_win_startup_enabled())
+        self.webhook_var.set(cfg.get("discord_webhook_url", ""))
+        self.bot_token_var.set(cfg.get("discord_bot_token", ""))
+        self.channel_id_var.set(str(cfg.get("discord_channel_id", "")))
+        self.owner_id_var.set(str(cfg.get("discord_owner_id", "")))
+        self._refresh_profile_list(cfg)
+        self.root.after(300, self._refresh_roblox_versions)
+
+    def _refresh_roblox_versions(self) -> None:
+        local_v = watchdog.get_exe_file_version(self.roblox_path_var.get().strip()) or "Chưa tìm thấy"
+        self.local_ver_lbl.configure(text=f"Bản trên máy: {local_v}")
+
+        def _fetch():
+            versions = roblox_updater.get_known_versions(fetch_live=True)
+            labels: list[str] = []
+            mapping: dict[str, str] = {}
+            for idx, item in enumerate(versions):
+                ver = item.get("version", "?")
+                up = item.get("upload", "")
+                tag = " (Mới nhất)" if idx == 0 else ""
+                lbl = f"{ver}{tag}  —  {up}"
+                labels.append(lbl)
+                mapping[lbl] = up
+
+            def _apply():
+                self._ver_entries = mapping
+                if labels:
+                    self.ver_combo.configure(values=labels)
+                    self.ver_choice_var.set(labels[0])
+
+            self.root.after(0, _apply)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _start_roblox_download(self) -> None:
+        choice = self.ver_choice_var.get()
+        upload = self._ver_entries.get(choice)
+        if not upload:
+            messagebox.showwarning("Chưa chọn phiên bản", "Hãy bấm nút 🔄 để tải danh sách phiên bản trước.")
+            return
+        exe_path_str = self.roblox_path_var.get().strip()
+        if not exe_path_str:
+            messagebox.showwarning("Thiếu thư mục", "Vui lòng chọn đường dẫn Roblox (.exe) trước.")
+            return
+        target_dir = Path(exe_path_str).parent
+
+        if not messagebox.askyesno(
+            "Xác nhận tải Roblox",
+            f"Tải & giải nén bản chính chủ:\n{choice}\nvào thư mục:\n{target_dir}?\n\n(Roblox đang mở sẽ tự tắt để tránh lỗi ghi file)",
+        ):
+            return
+
+        self.dl_ver_btn.configure(state="disabled", text="⏳ Đang tải...")
+        self.dl_progress.set(0)
+
+        clean_old = self.clean_old_ver_var.get()
+
+        def _worker():
+            try:
+                roblox_updater.download_and_install_version(
+                    upload,
+                    target_dir,
+                    on_progress=lambda r, t: self.root.after(
+                        0, lambda: (self.dl_progress.set(r), self.dl_status_lbl.configure(text=t, text_color=FG))
+                    ),
+                    clean_old_files=clean_old,
+                )
+                self.root.after(0, self._refresh_roblox_versions)
+            except Exception as exc:
+                err_msg = f"❌ Lỗi tải Roblox: {exc}"
+                logging.getLogger("watchdog").error(err_msg)
+                self.root.after(0, lambda: self.dl_status_lbl.configure(text=err_msg, text_color=RED))
+            finally:
+                self.root.after(0, lambda: self.dl_ver_btn.configure(state="normal", text="⬇️ Tải & Cài bản này"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_profile_list(self, cfg: dict | None = None) -> None:
+        cfg = cfg or watchdog.load_config()
+        profiles = cfg.get("profiles") or {}
+        if not profiles:
+            profiles = {
+                "Anime Adventures": {
+                    "roblox_exe_path": cfg.get("roblox_exe_path", ""),
+                    "my_app_path": cfg.get("my_app_path", ""),
+                    "wait_after_roblox_sec": cfg.get("wait_after_roblox_sec", 18),
+                    "game_xy": self.game_xy_var.get() or "192, 945",
+                    "play_xy": self.play_xy_var.get() or "905, 268",
+                }
+            }
+            cfg["profiles"] = profiles
+            cfg["active_profile"] = "Anime Adventures"
+            watchdog.save_config(cfg)
+        names = list(profiles.keys())
+        self.profile_combo.configure(values=names)
+        active = cfg.get("active_profile") or names[0]
+        self.profile_var.set(active if active in names else names[0])
+
+    def _on_profile_selected(self, name: str) -> None:
+        cfg = watchdog.load_config()
+        prof = (cfg.get("profiles") or {}).get(name)
+        if not prof:
+            return
+        self.roblox_path_var.set(prof.get("roblox_exe_path", self.roblox_path_var.get()))
+        self.app_path_var.set(prof.get("my_app_path", self.app_path_var.get()))
+        self.wait_game_var.set(str(prof.get("wait_after_roblox_sec", 18)))
+        self.game_xy_var.set(prof.get("game_xy", "192, 945"))
+        self.play_xy_var.set(prof.get("play_xy", "905, 268"))
+        cfg["active_profile"] = name
+        watchdog.save_config(cfg)
+        self._save_ui_to_cfg()
+        logging.getLogger("watchdog").info(f"🎮 Đã chuyển sang hồ sơ game: {name}")
+
+    def _save_as_profile(self) -> None:
+        name = simpledialog.askstring(
+            "Lưu Hồ sơ Game", "Nhập tên hồ sơ (ví dụ: Anime Adventures, Blox Fruits...):",
+            initialvalue=self.profile_var.get(), parent=self.root
+        )
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        cfg = watchdog.load_config()
+        profiles = cfg.get("profiles") or {}
+        profiles[name] = {
+            "roblox_exe_path": self.roblox_path_var.get().strip(),
+            "my_app_path": self.app_path_var.get().strip(),
+            "wait_after_roblox_sec": int(self.wait_game_var.get().strip() or 18),
+            "game_xy": self.game_xy_var.get().strip(),
+            "play_xy": self.play_xy_var.get().strip(),
+        }
+        cfg["profiles"] = profiles
+        cfg["active_profile"] = name
+        watchdog.save_config(cfg)
+        self._refresh_profile_list(cfg)
+        self._save_ui_to_cfg()
+        logging.getLogger("watchdog").info(f"💾 Đã lưu hồ sơ game: {name}")
+
+    def _delete_profile(self) -> None:
+        name = self.profile_var.get()
+        cfg = watchdog.load_config()
+        profiles = cfg.get("profiles") or {}
+        if len(profiles) <= 1:
+            messagebox.showinfo("Không thể xóa", "Cần giữ lại ít nhất 1 hồ sơ game.")
+            return
+        if name in profiles:
+            del profiles[name]
+            cfg["profiles"] = profiles
+            cfg["active_profile"] = next(iter(profiles.keys()))
+            watchdog.save_config(cfg)
+            self._refresh_profile_list(cfg)
+            logging.getLogger("watchdog").info(f"🗑️ Đã xóa hồ sơ game: {name}")
+
+    def _parse_xy(self, text: str, default: tuple[int, int]) -> tuple[int, int]:
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) == 2:
+            return int(parts[0]), int(parts[1])
+        return default
+
+    def _save_ui_to_cfg(self) -> None:
+        try:
+            cfg = watchdog.load_config()
+            cfg["roblox_exe_path"] = self.roblox_path_var.get().strip()
+            app_path = self.app_path_var.get().strip()
+            cfg["my_app_path"] = app_path
+            if app_path:
+                cfg["my_app_process_name"] = Path(app_path).name
+            cfg["roblox_startup_wait_sec"] = max(1, int(self.roblox_startup_var.get().strip()))
+            cfg["wait_after_roblox_sec"] = max(1, int(self.wait_game_var.get().strip()))
+            cfg["wait_after_app_launch_sec"] = max(1, int(self.wait_attach_var.get().strip()))
+            cfg["check_interval_sec"] = int(self.interval_var.get().strip())
+            cfg["hang_threshold_checks"] = int(self.hang_checks_var.get().strip())
+            cfg["update_check_interval_sec"] = max(10, int(self.update_interval_var.get().strip()))
+            cfg["periodic_report_mins"] = max(0, int(self.report_mins_var.get().strip() or 0))
+            cfg["freeze_detect_mins"] = max(0, int(self.freeze_mins_var.get().strip() or 0))
+
+            gx, gy = self._parse_xy(self.game_xy_var.get(), (192, 945))
+            px, py = self._parse_xy(self.play_xy_var.get(), (905, 268))
+            clicks = cfg.get("roblox_join_clicks") or [{}, {}]
+            while len(clicks) < 2:
+                clicks.append({})
+            clicks[0].update({"x": gx, "y": gy, "wait_sec": clicks[0].get("wait_sec", 3)})
+            clicks[1].update({"x": px, "y": py, "wait_sec": clicks[1].get("wait_sec", 2)})
+            cfg["roblox_join_clicks"] = clicks
+
+            cfg["close_vn_popup"] = self.close_vn_var.get()
+            cfg["auto_click_attach"] = self.auto_attach_var.get()
+            cfg["check_roblox_disconnect_log"] = self.check_log_var.get()
+            cfg["check_roblox_update"] = self.check_update_var.get()
+            cfg["wait_for_network"] = self.wait_network_var.get()
+            cfg["webhook_attach_error_image"] = self.webhook_img_var.get()
+            cfg["auto_start_watchdog"] = self.auto_start_var.get()
+            cfg["start_minimized"] = self.start_minimized_var.get()
+            self._set_win_startup(self.win_startup_var.get())
+            cfg["discord_webhook_url"] = self.webhook_var.get().strip()
+            cfg["discord_bot_token"] = self.bot_token_var.get().strip()
+            cfg["discord_channel_id"] = self.channel_id_var.get().strip()
+            cfg["discord_owner_id"] = self.owner_id_var.get().strip()
+
+            watchdog.save_config(cfg)
+            logging.getLogger("watchdog").info("Đã lưu cấu hình mới vào config.json.")
+        except Exception as exc:
+            messagebox.showerror("Lỗi cấu hình", f"Không thể lưu cấu hình: {exc}")
+
+    # ── WINDOWS STARTUP & SYSTEM TRAY ────────────────────────────
+    def _is_win_startup_enabled(self) -> bool:
+        res = subprocess.run(
+            ["schtasks", "/Query", "/TN", "RobloxWatchdog"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return res.returncode == 0
+
+    def _set_win_startup(self, enable: bool) -> None:
+        task_name = "RobloxWatchdog"
+        if enable:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            if not pythonw.exists():
+                pythonw = Path(sys.executable)
+            gui_script = Path(__file__).resolve()
+            tr = f'"{pythonw}" "{gui_script}" --minimized'
+            res = subprocess.run(
+                ["schtasks", "/Create", "/TN", task_name, "/TR", tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"],
+                capture_output=True,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0:
+                logging.getLogger("watchdog").info("⚡ Đã bật tự khởi động chạy nền cùng Windows (Task Scheduler).")
+            else:
+                logging.getLogger("watchdog").warning(f"Không tạo được Task Scheduler: {res.stderr.strip()}")
+        else:
+            if self._is_win_startup_enabled():
+                subprocess.run(
+                    ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                    capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                logging.getLogger("watchdog").info("Đã tắt tự khởi động cùng Windows.")
+
+    def _create_tray_image(self) -> Image.Image:
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((4, 4, 60, 60), fill=(99, 102, 241, 255))
+        d.ellipse((14, 14, 50, 50), fill=(15, 17, 23, 255))
+        d.ellipse((22, 22, 42, 42), fill=(34, 197, 94, 255))
+        return img
+
+    def _hide_to_tray(self) -> None:
+        self.root.withdraw()
+        if self.tray_icon is not None:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("Mở Roblox Watchdog", lambda _ic, _it: self.root.after(0, self._show_from_tray), default=True),
+            pystray.MenuItem("Bắt đầu / Dừng giám sát", lambda _ic, _it: self.root.after(0, self._toggle_watchdog)),
+            pystray.MenuItem("Khôi phục game ngay", lambda _ic, _it: self.root.after(0, self._trigger_recover)),
+            pystray.MenuItem("🔁 Khởi động lại app", lambda _ic, _it: self.root.after(0, self._restart_app)),
+            pystray.MenuItem("🚨 Khẩn cấp (Tắt hết)", lambda _ic, _it: self.root.after(0, self._emergency_exit)),
+            pystray.MenuItem("Thoát Watchdog", lambda _ic, _it: self.root.after(0, self._on_close)),
+        )
+        self.tray_icon = pystray.Icon("RobloxWatchdog", self._create_tray_image(), "Roblox Watchdog", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def _show_from_tray(self) -> None:
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    # ── TIMER LOGIC ──────────────────────────────────────────────
+    def parse_timer_spec(self, spec: str) -> tuple[int, str]:
+        raw = spec.strip()
+        if ":" in raw:
+            parts = raw.split(":")
+            if len(parts) != 2:
+                raise ValueError("Định dạng giờ phải là HH:MM (ví dụ 07:30)")
+            hh, mm = int(parts[0]), int(parts[1])
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError("Giờ phải từ 00:00 đến 23:59")
+            now = datetime.now()
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            secs = max(30, int((target - now).total_seconds()))
+            return secs, f"lúc {hh:02d}:{mm:02d}"
+
+        mins = int(raw)
+        if mins <= 0:
+            raise ValueError("Thời gian phải lớn hơn 0 phút")
+        return max(30, mins * 60), f"sau {mins} phút"
+
+    def _set_shutdown_timer_from_ui(self) -> None:
+        mode_map = {
+            "🔌 Tắt PC": "shutdown",
+            "🔁 Restart PC": "restart",
+            "🎮 Chỉ tắt Game & Tool": "apps_only",
+        }
+        mode = mode_map.get(self.timer_action_label.get(), "shutdown")
+        try:
+            if self.timer_input_type.get().startswith("🕐"):
+                hh = int(self.clk_hours_var.get())
+                mm = int(self.clk_mins_var.get())
+                spec = f"{hh:02d}:{mm:02d}"
+            else:
+                total_mins = int(self.cd_hours_var.get() or 0) * 60 + int(self.cd_mins_var.get() or 0)
+                if total_mins <= 0:
+                    raise ValueError("Hãy chọn ít nhất 1 phút.")
+                spec = str(total_mins)
+            self.schedule_custom_power(spec, mode)
+        except ValueError as exc:
+            messagebox.showwarning("Sai thời gian", str(exc))
+
+    def schedule_custom_power(self, spec: str, mode: str = "shutdown") -> str:
+        seconds, desc = self.parse_timer_spec(spec)
+        self.cancel_shutdown_timer(silent=True)
+
+        if mode == "restart":
+            subprocess.run(["shutdown", "/r", "/t", str(seconds)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.shutdown_mode_label = "Restart PC"
+        elif mode == "apps_only":
+            self.shutdown_mode_label = "Tắt Game & Tool"
+
+            def _kill_apps_later():
+                self.shutdown_target_ts = None
+                self.shutdown_total_secs = 0
+                self.shutdown_mode_label = ""
+                self.discord_ctrl.stop_and_kill_apps()
+                logging.getLogger("watchdog").warning("⏰ Đã đến giờ hẹn -> Đã tắt Roblox & Tool riêng.")
+                wh = (watchdog.load_config().get("discord_webhook_url") or "").strip()
+                if wh:
+                    watchdog.send_discord_webhook(wh, "⏰ **Roblox Watchdog**: Đã đến giờ hẹn và tắt Roblox + Tool riêng.")
+
+            self.custom_timer = threading.Timer(seconds, _kill_apps_later)
+            self.custom_timer.daemon = True
+            self.custom_timer.start()
+        else:
+            subprocess.run(["shutdown", "/s", "/t", str(seconds)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.shutdown_mode_label = "Tắt PC"
+
+        self.shutdown_target_ts = time.time() + seconds
+        self.shutdown_total_secs = seconds
+        target_clock = datetime.fromtimestamp(self.shutdown_target_ts).strftime("%H:%M:%S")
+        msg = f"⏰ Đã hẹn **{self.shutdown_mode_label}** {desc} (dự kiến {target_clock})."
+        logging.getLogger("watchdog").warning(msg.replace("**", ""))
+
+        if self.notify_timer_discord_var.get():
+            wh = (watchdog.load_config().get("discord_webhook_url") or "").strip()
+            if wh:
+                watchdog.send_discord_webhook(wh, msg)
+        return msg
+
+    def cancel_shutdown_timer(self, silent: bool = False) -> None:
+        if self.custom_timer:
+            self.custom_timer.cancel()
+            self.custom_timer = None
+        subprocess.run(["shutdown", "/a"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.shutdown_target_ts = None
+        self.shutdown_total_secs = 0
+        self.shutdown_mode_label = ""
+        if not silent:
+            logging.getLogger("watchdog").info("🛑 Đã hủy lịch hẹn giờ.")
+
+    # ── DISCORD & WATCHDOG CONTROLS ──────────────────────────────
+    def _test_webhook(self) -> None:
+        url = self.webhook_var.get().strip()
+        if not url:
+            messagebox.showwarning("Thiếu Webhook", "Vui lòng dán Discord Webhook URL vào ô trước.")
+            return
+        ok = watchdog.send_discord_webhook(
+            url, "✅ **Roblox Watchdog**: Kết nối Discord Webhook thành công!", logging.getLogger("watchdog")
+        )
+        if ok:
+            logging.getLogger("watchdog").info("Đã gửi tin nhắn test tới Discord Webhook thành công!")
+        else:
+            messagebox.showerror("Lỗi Webhook", "Không gửi được tới Discord Webhook. Kiểm tra lại URL.")
+
+    def _maybe_autostart_bot(self) -> None:
+        if self.bot_token_var.get().strip() and self.channel_id_var.get().strip():
+            self._toggle_bot()
+
+    def _toggle_bot(self) -> None:
+        if self.discord_ctrl.running:
+            self.discord_ctrl.stop()
+            self.bot_btn.configure(text="🤖  Bật Bot", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self._set_bot_online(False, "")
+            logging.getLogger("watchdog").info("Đã tắt Discord Bot.")
+            return
+
+        token = self.bot_token_var.get().strip()
+        ch_str = self.channel_id_var.get().strip()
+        ow_str = self.owner_id_var.get().strip()
+        if not token or not ch_str:
+            messagebox.showwarning("Thiếu thông tin Bot", "Vui lòng nhập Bot Token và Channel ID trước.")
+            return
+        try:
+            ch_id = int(ch_str)
+            ow_id = int(ow_str) if ow_str else None
+        except ValueError:
+            messagebox.showerror("Sai định dạng", "Channel ID và User ID phải là số.")
+            return
+
+        self._save_ui_to_cfg()
+        self.discord_ctrl.start(token, ch_id, ow_id)
+        self.bot_btn.configure(text="🤖  Tắt Bot", fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
+        self.bot_badge.configure(text="🤖 Bot: Đang kết nối...", text_color=AMBER, fg_color=AMBER_BG)
+        logging.getLogger("watchdog").info("Đang kết nối Discord Bot...")
+
+    def _set_bot_online(self, online: bool, name: str) -> None:
+        if online:
+            self.bot_badge.configure(text="🤖 Bot: Online", text_color=GREEN, fg_color=GREEN_BG)
+        else:
+            self.bot_badge.configure(text="🤖 Bot: Offline", text_color=MUTED, fg_color=INPUT_BG)
+            self.bot_btn.configure(text="🤖  Bật Bot", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+
+    def _resend_panel(self) -> None:
+        if self.discord_ctrl.send_panel_now():
+            logging.getLogger("watchdog").info("Đã gửi Bảng điều khiển mới lên Discord.")
+        else:
+            messagebox.showwarning("Bot chưa chạy", "Hãy bật Discord Bot trước khi gửi Panel.")
+
+    def _toggle_watchdog(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            if self.stop_event:
+                self.stop_event.set()
+            self.toggle_btn.configure(text="▶  Bắt đầu giám sát", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.recover_btn.configure(state="disabled")
+            self.start_ts = None
+            return
+
+        self._save_ui_to_cfg()
+        self.stop_event = threading.Event()
+        self.force_recover_event = threading.Event()
+        self.start_ts = time.time()
+        self.recovery_count = 0
+
+        self.toggle_btn.configure(text="⏹  Dừng giám sát", fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
+        self.recover_btn.configure(state="normal")
+
+        self.worker_thread = threading.Thread(
+            target=watchdog.run_watchdog,
+            kwargs={
+                "stop_event": self.stop_event,
+                "force_recover_event": self.force_recover_event,
+                "on_status": lambda txt, st: self.root.after(0, self._update_status, txt, st),
+                "on_recovery": lambda: self.root.after(0, self._inc_recovery),
+                "on_proc_state": lambda rb, ap: self.root.after(0, self._update_procs, rb, ap),
+                "on_version": lambda ver: self.root.after(0, self._update_version, ver),
+            },
+            daemon=True,
+        )
+        self.worker_thread.start()
+
+    def _trigger_recover(self) -> None:
+        if self.force_recover_event:
+            self.force_recover_event.set()
+
+    def _open_captures(self) -> None:
+        watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
+        os.startfile(str(watchdog.CAPTURES_DIR))
+
+    def _restart_app(self) -> None:
+        """Cleanly restart Watchdog GUI (inherits Admin privileges without UAC prompt)."""
+        logging.getLogger("watchdog").info("🔁 Đang khởi động lại Roblox Watchdog...")
+        if self.stop_event:
+            self.stop_event.set()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+        self.discord_ctrl.stop()
+        script = Path(__file__).resolve()
+        subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent))
+        self.root.destroy()
+        os._exit(0)
+
+    def _emergency_exit(self) -> None:
+        if self.stop_event:
+            self.stop_event.set()
+        self.cancel_shutdown_timer(silent=True)
+        self.discord_ctrl.stop()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+        try:
+            cfg = watchdog.load_config()
+            app_proc = (cfg.get("my_app_process_name") or "").strip()
+        except Exception:
+            app_proc = ""
+
+        watchdog.kill_process_name(watchdog.WERFAULT_PROCESS)
+        watchdog.kill_process_name(watchdog.ROBLOX_PROCESS)
+        if app_proc:
+            watchdog.kill_process_name(app_proc)
+        self.root.destroy()
+        os._exit(0)
+
+    def _update_status(self, text: str, state: str) -> None:
+        color_map = {
+            "running": (GREEN, GREEN_BG),
+            "recovering": (AMBER, AMBER_BG),
+            "stopped": (MUTED, INPUT_BG),
+        }
+        fg, bg = color_map.get(state, (MUTED, INPUT_BG))
+        self.status_lbl.configure(text=f"● {text}", text_color=fg, fg_color=bg)
+        if state == "stopped":
+            self.toggle_btn.configure(text="▶  Bắt đầu giám sát", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.recover_btn.configure(state="disabled")
+
+    def _inc_recovery(self) -> None:
+        self.recovery_count += 1
+
+    def _update_version(self, ver: str) -> None:
+        self.roblox_version = ver
+        self.kpi_roblox_val[1].configure(text=f"Ver: {ver}")
+
+    def _update_procs(self, roblox_up: bool, app_up: bool) -> None:
+        self.kpi_roblox_val[0].configure(text="● Đang chạy" if roblox_up else "● Đã tắt", text_color=GREEN if roblox_up else RED)
+        self.kpi_tool_val[0].configure(text="● Đang chạy" if app_up else "● Đã tắt", text_color=GREEN if app_up else RED)
+
+    def _tick_ui(self) -> None:
+        uptime_str = "00:00:00"
+        if self.start_ts and self.worker_thread and self.worker_thread.is_alive():
+            elapsed = int(time.time() - self.start_ts)
+            h, rem = divmod(elapsed, 3600)
+            m, s = divmod(rem, 60)
+            uptime_str = f"{h:02d}:{m:02d}:{s:02d}"
+        self.kpi_uptime_val[0].configure(text=uptime_str)
+        self.kpi_uptime_val[1].configure(text=f"Hồi phục: {self.recovery_count} lần")
+
+        ram_str = discord_bot.get_ram_usage_str().split(" ")[0]
+        self.kpi_sys_val[0].configure(text=f"RAM: {ram_str}")
+
+        if self.shutdown_target_ts:
+            left = max(0, int(self.shutdown_target_ts - time.time()))
+            lh, lrem = divmod(left, 3600)
+            lm, ls = divmod(lrem, 60)
+            cd_str = f"{lh:02d}:{lm:02d}:{ls:02d}"
+            target_clock = datetime.fromtimestamp(self.shutdown_target_ts).strftime("%H:%M:%S")
+            self.kpi_sys_val[1].configure(text=f"⏰ {self.shutdown_mode_label}: {cd_str}", text_color=AMBER)
+            self.timer_big_lbl.configure(text=cd_str, text_color=AMBER)
+            self.timer_sub_lbl.configure(
+                text=f"Đang hẹn {self.shutdown_mode_label} vào lúc {target_clock}", text_color=FG
+            )
+            if self.shutdown_total_secs > 0:
+                ratio = max(0.0, min(1.0, 1.0 - left / self.shutdown_total_secs))
+                self.timer_progress.set(ratio)
+        else:
+            self.kpi_sys_val[1].configure(text="Chưa hẹn giờ", text_color=MUTED)
+            self.timer_big_lbl.configure(text="00:00:00", text_color=MUTED)
+            self.timer_sub_lbl.configure(text="Chưa có lịch hẹn giờ nào đang chạy.", text_color=MUTED)
+            self.timer_progress.set(0)
+
+        self.root.after(1000, self._tick_ui)
+
+    def _poll_logs(self) -> None:
+        while not self.log_queue.empty():
+            level, msg = self.log_queue.get_nowait()
+            tag = level if level in ("INFO", "WARNING", "ERROR") else "INFO"
+            self.log_box._textbox.insert("end", msg + "\n", tag)
+            self.log_box._textbox.see("end")
+        self.root.after(150, self._poll_logs)
+
+    def _on_close(self) -> None:
+        if self.stop_event:
+            self.stop_event.set()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+        self.discord_ctrl.stop()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = ctk.CTk()
+    WatchdogGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

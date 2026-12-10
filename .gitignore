@@ -1,0 +1,14 @@
+# Sensitive local configuration & secrets (NEVER commit)
+config.json
+
+# Runtime logs & captured screenshots
+watchdog.log
+captures/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
