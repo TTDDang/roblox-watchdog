@@ -254,11 +254,41 @@ class AgentPromptModal(discord.ui.Modal, title="🤖 Chat với Antigravity (agy
         )
 
 
+class AntiAfkModal(discord.ui.Modal, title="🕹️ Cài đặt Anti-AFK (Space)"):
+    minutes_input = discord.ui.TextInput(
+        label="Chu kỳ nhấn phím Space (phút, 0 = tắt)",
+        placeholder="Ví dụ: 15 (nhấn Space mỗi 15 phút), 0 = tắt",
+        default="15",
+        min_length=1,
+        max_length=4,
+        required=True,
+    )
+
+    def __init__(self, controller: "DiscordController"):
+        super().__init__()
+        self.controller = controller
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            mins = int(self.minutes_input.value.strip())
+            if mins < 0:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("❌ Vui lòng nhập số phút >= 0 (0 = tắt).", ephemeral=True)
+            return
+
+        self.controller.set_anti_afk_mins(mins)
+        msg = f"🕹️ Đã bật **Anti-AFK** (nhấn `Space` mỗi **{mins} phút**)." if mins > 0 else "🕹️ Đã **TẮT Anti-AFK**."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
 class SystemActionSelect(discord.ui.Select):
     def __init__(self, controller: "DiscordController"):
         self.controller = controller
         options = [
             discord.SelectOption(label="Chat với Antigravity (agy CLI)", value="agent_chat", emoji="🤖", description="Nhờ Antigravity đọc log, sửa code, xử lý lỗi trực tiếp trên PC"),
+            discord.SelectOption(label="Bật/Tắt Chế độ chỉ Roblox (Sạch)", value="toggle_roblox_only", emoji="🎮", description="Theo dõi Roblox không cần tool phụ (tự động cập nhật Panel)"),
+            discord.SelectOption(label="Cài Anti-AFK (chống kick 20 phút)", value="set_anti_afk", emoji="🕹️", description="Nhấn Space định kỳ khi Roblox đang mở trên cùng"),
             discord.SelectOption(label="Click / Gửi phím từ xa (chữa cháy popup)", value="remote_input", emoji="🖱️", description="Bấm tọa độ x,y hoặc phím space/esc/enter từ điện thoại"),
             discord.SelectOption(label="Cập nhật Roblox Standalone (bản mới nhất)", value="update_roblox", emoji="⬇️", description="Tải bản mới từ Roblox CDN & xóa sạch file bản cũ"),
             discord.SelectOption(label="Custom Shutdown (phút / HH:MM / chế độ)", value="schedule_shutdown", emoji="⏰", description="Hẹn tắt PC, Restart hoặc chỉ tắt Game theo phút hoặc giờ"),
@@ -287,6 +317,15 @@ class SystemActionSelect(discord.ui.Select):
         choice = self.values[0]
         if choice == "agent_chat":
             await interaction.response.send_modal(AgentPromptModal(self.controller))
+        elif choice == "toggle_roblox_only":
+            await interaction.response.defer(thinking=False)
+            new_state = self.controller.set_roblox_only_mode(None)
+            embed = await asyncio.to_thread(self.controller.build_status_embed, "🖥️ Bảng điều khiển Roblox Watchdog")
+            await interaction.edit_original_response(embed=embed, view=self.view)
+            txt = "🎮 Đã **BẬT Chế độ chỉ Roblox** (bỏ qua tool phụ)." if new_state else "🔧 Đã **TẮT Chế độ chỉ Roblox** (theo dõi cả tool phụ)."
+            await interaction.followup.send(txt, ephemeral=True)
+        elif choice == "set_anti_afk":
+            await interaction.response.send_modal(AntiAfkModal(self.controller))
         elif choice == "remote_input":
             await interaction.response.send_modal(RemoteInputModal(self.controller))
         elif choice == "update_roblox":
@@ -772,6 +811,24 @@ class DiscordController:
         asyncio.run_coroutine_threadsafe(_send(), self.loop)
         return True
 
+    def set_roblox_only_mode(self, enabled: bool | None = None) -> bool:
+        cfg = watchdog.load_config()
+        new_val = (not bool(cfg.get("roblox_only_mode", False))) if enabled is None else bool(enabled)
+        cfg["roblox_only_mode"] = new_val
+        watchdog.save_config(cfg)
+        self.gui.root.after(0, lambda: self.gui.roblox_only_var.set(new_val))
+        logging.getLogger("watchdog").info(f"🎮 Chế độ chỉ Roblox: {'BẬT' if new_val else 'TẮT'}")
+        return new_val
+
+    def set_anti_afk_mins(self, minutes: int) -> int:
+        mins = max(0, int(minutes))
+        cfg = watchdog.load_config()
+        cfg["anti_afk_mins"] = mins
+        watchdog.save_config(cfg)
+        self.gui.root.after(0, lambda: self.gui.anti_afk_var.set(str(mins)))
+        logging.getLogger("watchdog").info(f"🕹️ Đã đặt Anti-AFK: {mins} phút (0 = tắt)")
+        return mins
+
     def trigger_recover(self) -> bool:
         if self.gui.worker_thread and self.gui.worker_thread.is_alive() and self.gui.force_recover_event:
             self.gui.force_recover_event.set()
@@ -911,6 +968,24 @@ class DiscordController:
                 await interaction.response.send_message(f"⌨️ Đã bấm phím `{key}`.", ephemeral=True)
             else:
                 await interaction.response.send_message(f"❌ Phím không hợp lệ: `{key}`", ephemeral=True)
+
+        @bot.tree.command(name="roblox_only", description="Bật/Tắt chế độ chỉ theo dõi Roblox (không dùng tool phụ)")
+        async def slash_roblox_only(interaction: discord.Interaction, bat: bool | None = None):
+            if self.owner_id and interaction.user.id != self.owner_id:
+                await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
+                return
+            state = self.set_roblox_only_mode(bat)
+            txt = "🎮 Đã **BẬT Chế độ chỉ Roblox** (bỏ qua tool phụ)." if state else "🔧 Đã **TẮT Chế độ chỉ Roblox** (theo dõi cả tool phụ)."
+            await interaction.response.send_message(txt, ephemeral=True)
+
+        @bot.tree.command(name="anti_afk", description="Đặt chu kỳ Anti-AFK nhấn Space (phút, 0 = tắt)")
+        async def slash_anti_afk(interaction: discord.Interaction, phut: int):
+            if self.owner_id and interaction.user.id != self.owner_id:
+                await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
+                return
+            mins = self.set_anti_afk_mins(phut)
+            msg = f"🕹️ Đã bật **Anti-AFK** (nhấn `Space` mỗi **{mins} phút**)." if mins > 0 else "🕹️ Đã **TẮT Anti-AFK**."
+            await interaction.response.send_message(msg, ephemeral=True)
 
         @bot.command(name="panel")
         async def cmd_panel(ctx: commands.Context):
