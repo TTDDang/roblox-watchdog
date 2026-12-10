@@ -1,9 +1,19 @@
 # Sensitive local configuration & secrets (NEVER commit)
 config.json
+*.env
+.env*
+*secret*
+*token*
+*_backup*
+*.bak
 
-# Runtime logs & captured screenshots
-watchdog.log
+# Runtime logs & captured media
+*.log
 captures/
+*.png
+*.jpg
+*.jpeg
+*.mp4
 
 # Python artifacts
 __pycache__/
