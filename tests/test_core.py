@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
 
 import discord_bot
 import gui
+import i18n
 import roblox_updater
 import watchdog
 
@@ -92,6 +93,15 @@ class TestTimerSpec(unittest.TestCase):
             gui.WatchdogGUI.parse_timer_spec(None, "0")
         with self.assertRaises(ValueError):
             gui.WatchdogGUI.parse_timer_spec(None, "25:99")
+
+
+class TestI18n(unittest.TestCase):
+    def test_all_five_languages_complete(self):
+        self.assertEqual(set(i18n.LANGUAGES.keys()), {"vi", "en", "zh", "es", "pt"})
+        base_keys = set(i18n.TRANSLATIONS["en"].keys())
+        for code in i18n.LANGUAGES:
+            self.assertEqual(set(i18n.TRANSLATIONS[code].keys()), base_keys, f"Missing keys in {code}")
+            self.assertTrue(i18n.t("btn_start", lang=code))
 
 
 if __name__ == "__main__":

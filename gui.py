@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 import pystray
 
 import discord_bot
+import i18n
 import roblox_updater
 import watchdog
 
@@ -73,6 +74,7 @@ class WatchdogGUI:
         self.discord_ctrl = discord_bot.DiscordController(self)
         self.tray_icon = None
 
+        self.lang = i18n.get_active_lang()
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         self.pages: dict[str, ctk.CTkFrame] = {}
 
@@ -108,31 +110,31 @@ class WatchdogGUI:
             brand, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 20, "bold"), text_color=FG
         ).pack(anchor="w")
         ctk.CTkLabel(
-            brand, text="Roblox Auto-Guard & Remote", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
+            brand, text=i18n.t("app_subtitle", self.lang), font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
         ).pack(anchor="w")
 
         # Status Pills
         pills = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        pills.pack(fill="x", padx=16, pady=(0, 16))
+        pills.pack(fill="x", padx=16, pady=(0, 14))
         self.status_lbl = ctk.CTkLabel(
-            pills, text="● ĐÃ DỪNG", font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            pills, text=i18n.t("status_stopped", self.lang), font=ctk.CTkFont("Segoe UI", 11, "bold"),
             fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=28
         )
         self.status_lbl.pack(fill="x", pady=(0, 6))
         self.bot_badge = ctk.CTkLabel(
-            pills, text="🤖 Bot: Offline", font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            pills, text=i18n.t("bot_offline", self.lang), font=ctk.CTkFont("Segoe UI", 11, "bold"),
             fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=26
         )
         self.bot_badge.pack(fill="x")
 
         # Navigation
         nav_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        nav_frame.pack(fill="x", padx=12, pady=(4, 12))
+        nav_frame.pack(fill="x", padx=12, pady=(4, 10))
         for key, text in (
-            ("dashboard", "📊   Tổng quan & Log"),
-            ("timer", "⏰   Hẹn giờ tắt máy"),
-            ("settings", "⚙️   Cấu hình & Hồ sơ"),
-            ("discord", "🤖   Discord Remote"),
+            ("dashboard", i18n.t("nav_dashboard", self.lang)),
+            ("timer", i18n.t("nav_timer", self.lang)),
+            ("settings", i18n.t("nav_settings", self.lang)),
+            ("discord", i18n.t("nav_discord", self.lang)),
         ):
             btn = ctk.CTkButton(
                 nav_frame,
@@ -151,22 +153,37 @@ class WatchdogGUI:
 
         # Bottom Controls in Sidebar
         bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom.pack(side="bottom", fill="x", padx=14, pady=16)
+        bottom.pack(side="bottom", fill="x", padx=14, pady=14)
+
+        lang_row = ctk.CTkFrame(bottom, fg_color="transparent")
+        lang_row.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(lang_row, text="🌐", font=ctk.CTkFont("Segoe UI", 13)).pack(side="left", padx=(0, 6))
+        self.lang_var = tk.StringVar(value=i18n.LANGUAGES.get(self.lang, "Tiếng Việt"))
+        ctk.CTkComboBox(
+            lang_row,
+            variable=self.lang_var,
+            values=list(i18n.LANGUAGES.values()),
+            height=28,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+            button_color=ACCENT,
+            command=self._on_language_change,
+        ).pack(side="left", fill="x", expand=True)
 
         self.topmost_var = tk.BooleanVar(value=False)
         ctk.CTkSwitch(
             bottom,
-            text="Luôn nổi (Topmost)",
+            text=i18n.t("topmost", self.lang),
             variable=self.topmost_var,
             command=lambda: self.root.attributes("-topmost", self.topmost_var.get()),
             font=ctk.CTkFont("Segoe UI", 11),
             text_color=MUTED,
             progress_color=ACCENT,
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 10))
 
         self.toggle_btn = ctk.CTkButton(
             bottom,
-            text="▶  Bắt đầu giám sát",
+            text=i18n.t("btn_start", self.lang),
             command=self._toggle_watchdog,
             height=40,
             corner_radius=10,
@@ -179,7 +196,7 @@ class WatchdogGUI:
 
         self.recover_btn = ctk.CTkButton(
             bottom,
-            text="🔄  Khôi phục ngay",
+            text=i18n.t("btn_recover", self.lang),
             command=self._trigger_recover,
             height=34,
             corner_radius=10,
@@ -192,7 +209,7 @@ class WatchdogGUI:
 
         ctk.CTkButton(
             bottom,
-            text="📥  Ẩn xuống khay",
+            text=i18n.t("btn_hide_tray", self.lang),
             command=self._hide_to_tray,
             height=34,
             corner_radius=10,
@@ -203,7 +220,7 @@ class WatchdogGUI:
 
         ctk.CTkButton(
             bottom,
-            text="🔁  Khởi động lại app",
+            text=i18n.t("btn_restart_app", self.lang),
             command=self._restart_app,
             height=34,
             corner_radius=10,
@@ -214,7 +231,7 @@ class WatchdogGUI:
 
         ctk.CTkButton(
             bottom,
-            text="🚨  Khẩn cấp (Tắt hết)",
+            text=i18n.t("btn_emergency", self.lang),
             command=self._emergency_exit,
             height=36,
             corner_radius=10,
@@ -257,30 +274,30 @@ class WatchdogGUI:
         for i in range(4):
             kpi_row.grid_columnconfigure(i, weight=1, uniform="kpi")
 
-        self.kpi_roblox_val = self._make_kpi_card(kpi_row, 0, "🎮 ROBLOX", "—", "Ver: —")
-        self.kpi_tool_val = self._make_kpi_card(kpi_row, 1, "🔧 TOOL RIÊNG", "—", "Companion App")
-        self.kpi_uptime_val = self._make_kpi_card(kpi_row, 2, "⏱️ UPTIME", "00:00:00", "Hồi phục: 0 lần")
-        self.kpi_sys_val = self._make_kpi_card(kpi_row, 3, "🧠 RAM & HẸN GIỜ", "—", "Chưa hẹn giờ")
+        self.kpi_roblox_val = self._make_kpi_card(kpi_row, 0, i18n.t("kpi_roblox", self.lang), "—", "Ver: —")
+        self.kpi_tool_val = self._make_kpi_card(kpi_row, 1, i18n.t("kpi_tool", self.lang), "—", "Companion App")
+        self.kpi_uptime_val = self._make_kpi_card(kpi_row, 2, i18n.t("kpi_uptime", self.lang), "00:00:00", i18n.t("kpi_recoveries", self.lang, n=0))
+        self.kpi_sys_val = self._make_kpi_card(kpi_row, 3, i18n.t("kpi_sys", self.lang), "—", i18n.t("kpi_no_timer", self.lang))
 
         # Log Header Bar
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         ctk.CTkLabel(
-            bar, text="Nhật ký hoạt động trực tiếp", font=ctk.CTkFont("Segoe UI", 14, "bold"), text_color=FG
+            bar, text=i18n.t("log_title", self.lang), font=ctk.CTkFont("Segoe UI", 14, "bold"), text_color=FG
         ).pack(side="left")
 
         ctk.CTkButton(
-            bar, text="🧹 Xóa log", width=86, height=28, corner_radius=8,
+            bar, text=i18n.t("btn_clear_log", self.lang), width=86, height=28, corner_radius=8,
             fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
             command=lambda: self.log_box.delete("1.0", "end"),
         ).pack(side="right")
         ctk.CTkButton(
-            bar, text="📋 Copy log", width=90, height=28, corner_radius=8,
+            bar, text=i18n.t("btn_copy_log", self.lang), width=90, height=28, corner_radius=8,
             fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
             command=self._copy_logs,
         ).pack(side="right", padx=(0, 6))
         ctk.CTkButton(
-            bar, text="📁 Mở Captures", width=110, height=28, corner_radius=8,
+            bar, text=i18n.t("btn_open_captures", self.lang), width=110, height=28, corner_radius=8,
             fg_color=INPUT_BG, hover_color=BORDER, font=ctk.CTkFont("Segoe UI", 11),
             command=self._open_captures,
         ).pack(side="right", padx=(0, 6))
@@ -322,7 +339,7 @@ class WatchdogGUI:
         self.pages["timer"] = page
 
         ctk.CTkLabel(
-            page, text="⏰ Hẹn giờ tắt máy & dừng game", font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
+            page, text=i18n.t("timer_header", self.lang), font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
         ).pack(anchor="w", pady=(0, 12))
 
         # Hero Card
@@ -333,7 +350,7 @@ class WatchdogGUI:
         )
         self.timer_big_lbl.pack(anchor="w", padx=22, pady=(16, 0))
         self.timer_sub_lbl = ctk.CTkLabel(
-            hero, text="Chưa có lịch hẹn giờ nào đang chạy.", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
+            hero, text=i18n.t("timer_idle", self.lang), font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
         )
         self.timer_sub_lbl.pack(anchor="w", padx=22, pady=(2, 10))
         self.timer_progress = ctk.CTkProgressBar(
@@ -346,10 +363,12 @@ class WatchdogGUI:
         cfg_box = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
         cfg_box.pack(fill="x", pady=(0, 14))
 
-        self.timer_input_type = tk.StringVar(value="⏳ Đếm ngược")
+        self.timer_mode_cd_lbl = i18n.t("timer_mode_cd", self.lang)
+        self.timer_mode_clk_lbl = i18n.t("timer_mode_clk", self.lang)
+        self.timer_input_type = tk.StringVar(value=self.timer_mode_cd_lbl)
         mode_seg = ctk.CTkSegmentedButton(
             cfg_box,
-            values=["⏳ Đếm ngược", "🕐 Mốc giờ (HH:MM)"],
+            values=[self.timer_mode_cd_lbl, self.timer_mode_clk_lbl],
             variable=self.timer_input_type,
             command=self._switch_timer_input_mode,
             font=ctk.CTkFont("Segoe UI", 12, "bold"),
@@ -363,11 +382,11 @@ class WatchdogGUI:
         self.cd_frame = ctk.CTkFrame(cfg_box, fg_color="transparent")
         self.cd_hours_var = tk.StringVar(value="1")
         self.cd_mins_var = tk.StringVar(value="0")
-        ctk.CTkLabel(self.cd_frame, text="Giờ:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkLabel(self.cd_frame, text=i18n.t("timer_hours", self.lang), font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
         ctk.CTkEntry(self.cd_frame, textvariable=self.cd_hours_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
             side="left", padx=(6, 12)
         )
-        ctk.CTkLabel(self.cd_frame, text="Phút:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkLabel(self.cd_frame, text=i18n.t("timer_mins", self.lang), font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
         ctk.CTkEntry(self.cd_frame, textvariable=self.cd_mins_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
             side="left", padx=(6, 16)
         )
@@ -382,7 +401,7 @@ class WatchdogGUI:
         self.clk_frame = ctk.CTkFrame(cfg_box, fg_color="transparent")
         self.clk_hours_var = tk.StringVar(value="07")
         self.clk_mins_var = tk.StringVar(value="00")
-        ctk.CTkLabel(self.clk_frame, text="Đúng lúc:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkLabel(self.clk_frame, text=i18n.t("timer_at", self.lang), font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
         ctk.CTkEntry(self.clk_frame, textvariable=self.clk_hours_var, width=56, fg_color=INPUT_BG, border_color=BORDER).pack(
             side="left", padx=(8, 4)
         )
@@ -400,13 +419,16 @@ class WatchdogGUI:
         self.cd_frame.pack(fill="x", padx=18, pady=(0, 14))
 
         # Action Mode Segmented Button
-        ctk.CTkLabel(cfg_box, text="Hành động khi đến giờ:", font=ctk.CTkFont("Segoe UI", 12, "bold"), text_color=MUTED).pack(
+        ctk.CTkLabel(cfg_box, text=i18n.t("timer_action_lbl", self.lang), font=ctk.CTkFont("Segoe UI", 12, "bold"), text_color=MUTED).pack(
             anchor="w", padx=18, pady=(0, 6)
         )
-        self.timer_action_label = tk.StringVar(value="🔌 Tắt PC")
+        self.act_shutdown_lbl = i18n.t("act_shutdown", self.lang)
+        self.act_restart_lbl = i18n.t("act_restart", self.lang)
+        self.act_apps_lbl = i18n.t("act_apps", self.lang)
+        self.timer_action_label = tk.StringVar(value=self.act_shutdown_lbl)
         ctk.CTkSegmentedButton(
             cfg_box,
-            values=["🔌 Tắt PC", "🔁 Restart PC", "🎮 Chỉ tắt Game & Tool"],
+            values=[self.act_shutdown_lbl, self.act_restart_lbl, self.act_apps_lbl],
             variable=self.timer_action_label,
             font=ctk.CTkFont("Segoe UI", 12, "bold"),
             selected_color=AMBER,
@@ -419,23 +441,23 @@ class WatchdogGUI:
         act = ctk.CTkFrame(page, fg_color="transparent")
         act.pack(fill="x")
         ctk.CTkButton(
-            act, text="⏰  Bắt đầu hẹn giờ", command=self._set_shutdown_timer_from_ui,
+            act, text=i18n.t("btn_start_timer", self.lang), command=self._set_shutdown_timer_from_ui,
             height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
             fg_color=AMBER, hover_color=AMBER_HOVER, text_color="#451a03",
         ).pack(side="left")
         ctk.CTkButton(
-            act, text="🛑  Hủy hẹn giờ", command=self.cancel_shutdown_timer,
+            act, text=i18n.t("btn_cancel_timer", self.lang), command=self.cancel_shutdown_timer,
             height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13),
             fg_color=INPUT_BG, hover_color=BORDER,
         ).pack(side="left", padx=10)
         self.notify_timer_discord_var = tk.BooleanVar(value=True)
         ctk.CTkSwitch(
-            act, text="📢 Báo qua Discord Webhook", variable=self.notify_timer_discord_var,
+            act, text=i18n.t("sw_notify_discord", self.lang), variable=self.notify_timer_discord_var,
             font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED, progress_color=ACCENT,
         ).pack(side="right")
 
     def _switch_timer_input_mode(self, choice: str) -> None:
-        if choice.startswith("🕐"):
+        if choice == self.timer_mode_clk_lbl:
             self.cd_frame.pack_forget()
             self.clk_frame.pack(fill="x", padx=18, pady=(0, 14), before=self.cd_frame.master.winfo_children()[-2])
         else:
@@ -452,7 +474,7 @@ class WatchdogGUI:
         p_card.pack(fill="x", pady=(0, 12))
         p_in = ctk.CTkFrame(p_card, fg_color="transparent")
         p_in.pack(fill="x", padx=14, pady=12)
-        ctk.CTkLabel(p_in, text="🎮 Hồ sơ game:", font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left")
+        ctk.CTkLabel(p_in, text=i18n.t("profile_lbl", self.lang), font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left")
         self.profile_var = tk.StringVar(value="Anime Adventures")
         self.profile_combo = ctk.CTkComboBox(
             p_in, variable=self.profile_var, values=["Anime Adventures"], width=210,
@@ -460,11 +482,11 @@ class WatchdogGUI:
         )
         self.profile_combo.pack(side="left", padx=10)
         ctk.CTkButton(
-            p_in, text="➕ Lưu Profile", width=105, height=30, corner_radius=8,
+            p_in, text=i18n.t("btn_save_profile", self.lang), width=115, height=30, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._save_as_profile,
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            p_in, text="🗑️ Xóa", width=70, height=30, corner_radius=8,
+            p_in, text=i18n.t("btn_del_profile", self.lang), width=76, height=30, corner_radius=8,
             fg_color=INPUT_BG, hover_color=BORDER, command=self._delete_profile,
         ).pack(side="left")
 
@@ -473,17 +495,17 @@ class WatchdogGUI:
         upd_card.pack(fill="x", pady=(0, 12))
         u_top = ctk.CTkFrame(upd_card, fg_color="transparent")
         u_top.pack(fill="x", padx=14, pady=(10, 6))
-        ctk.CTkLabel(u_top, text="⬇️ Tải Roblox Standalone (CDN chính chủ):", font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(
+        ctk.CTkLabel(u_top, text=i18n.t("dl_title", self.lang), font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(
             side="left"
         )
         self.local_ver_lbl = ctk.CTkLabel(
-            u_top, text="Bản trên máy: —", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
+            u_top, text=i18n.t("dl_local_ver", self.lang, ver="—"), font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
         )
         self.local_ver_lbl.pack(side="right")
 
         u_row = ctk.CTkFrame(upd_card, fg_color="transparent")
         u_row.pack(fill="x", padx=14, pady=(0, 8))
-        self.ver_choice_var = tk.StringVar(value="Đang tải danh sách...")
+        self.ver_choice_var = tk.StringVar(value="...")
         self.ver_combo = ctk.CTkComboBox(
             u_row, variable=self.ver_choice_var, values=[], width=340,
             fg_color=INPUT_BG, border_color=BORDER, button_color=ACCENT,
@@ -496,7 +518,7 @@ class WatchdogGUI:
         ).pack(side="left", padx=(0, 8))
 
         self.dl_ver_btn = ctk.CTkButton(
-            u_row, text="⬇️ Tải & Cài bản này", height=30, corner_radius=8,
+            u_row, text=i18n.t("dl_btn", self.lang), height=30, corner_radius=8,
             fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16",
             font=ctk.CTkFont("Segoe UI", 12, "bold"), command=self._start_roblox_download,
         )
@@ -504,12 +526,12 @@ class WatchdogGUI:
 
         self.clean_old_ver_var = tk.BooleanVar(value=True)
         ctk.CTkSwitch(
-            upd_card, text="🧹 Xóa sạch file phiên bản cũ trước khi giải nén (an toàn: chỉ xóa sau khi tải xong)",
+            upd_card, text=i18n.t("dl_clean_old", self.lang),
             variable=self.clean_old_ver_var, font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED, progress_color=ACCENT,
         ).pack(anchor="w", padx=14, pady=(0, 6))
 
         self.dl_status_lbl = ctk.CTkLabel(
-            upd_card, text="Chọn phiên bản từ mới nhất tới cũ nhất rồi bấm Tải & Cài.",
+            upd_card, text=i18n.t("dl_hint", self.lang),
             font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
         )
         self.dl_status_lbl.pack(anchor="w", padx=14, pady=(0, 4))
@@ -609,7 +631,7 @@ class WatchdogGUI:
             ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 28), pady=5)
 
         ctk.CTkButton(
-            page, text="💾  Lưu tất cả cấu hình", command=self._save_ui_to_cfg,
+            page, text=i18n.t("btn_save_all", self.lang), command=self._save_ui_to_cfg,
             height=40, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
         ).pack(anchor="w", pady=(2, 8))
@@ -620,7 +642,7 @@ class WatchdogGUI:
         self.pages["discord"] = page
 
         ctk.CTkLabel(
-            page, text="🤖 Điều khiển từ xa qua Discord", font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
+            page, text=i18n.t("discord_header", self.lang), font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
         ).pack(anchor="w", pady=(0, 12))
 
         card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
@@ -665,18 +687,18 @@ class WatchdogGUI:
         act = ctk.CTkFrame(page, fg_color="transparent")
         act.pack(fill="x", pady=(0, 14))
         self.bot_btn = ctk.CTkButton(
-            act, text="🤖  Bật Bot", command=self._toggle_bot,
+            act, text=i18n.t("btn_bot_on", self.lang), command=self._toggle_bot,
             height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 13, "bold"),
             fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16",
         )
         self.bot_btn.pack(side="left")
         ctk.CTkButton(
-            act, text="📤  Gửi Panel mới", command=self._resend_panel,
+            act, text=i18n.t("btn_resend_panel", self.lang), command=self._resend_panel,
             height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 12),
             fg_color=INPUT_BG, hover_color=BORDER,
         ).pack(side="left", padx=10)
         ctk.CTkButton(
-            act, text="💾  Lưu cấu hình", command=self._save_ui_to_cfg,
+            act, text=i18n.t("btn_save_cfg", self.lang), command=self._save_ui_to_cfg,
             height=38, corner_radius=10, font=ctk.CTkFont("Segoe UI", 12, "bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
         ).pack(side="left")
@@ -1082,13 +1104,13 @@ class WatchdogGUI:
 
     def _set_shutdown_timer_from_ui(self) -> None:
         mode_map = {
-            "🔌 Tắt PC": "shutdown",
-            "🔁 Restart PC": "restart",
-            "🎮 Chỉ tắt Game & Tool": "apps_only",
+            self.act_shutdown_lbl: "shutdown",
+            self.act_restart_lbl: "restart",
+            self.act_apps_lbl: "apps_only",
         }
         mode = mode_map.get(self.timer_action_label.get(), "shutdown")
         try:
-            if self.timer_input_type.get().startswith("🕐"):
+            if self.timer_input_type.get() == self.timer_mode_clk_lbl:
                 hh = int(self.clk_hours_var.get())
                 mm = int(self.clk_mins_var.get())
                 spec = f"{hh:02d}:{mm:02d}"
@@ -1172,7 +1194,7 @@ class WatchdogGUI:
     def _toggle_bot(self) -> None:
         if self.discord_ctrl.running:
             self.discord_ctrl.stop()
-            self.bot_btn.configure(text="🤖  Bật Bot", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.bot_btn.configure(text=i18n.t("btn_bot_on", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
             self._set_bot_online(False, "")
             logging.getLogger("watchdog").info("Đã tắt Discord Bot.")
             return
@@ -1192,16 +1214,16 @@ class WatchdogGUI:
 
         self._save_ui_to_cfg()
         self.discord_ctrl.start(token, ch_id, ow_id)
-        self.bot_btn.configure(text="🤖  Tắt Bot", fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
-        self.bot_badge.configure(text="🤖 Bot: Đang kết nối...", text_color=AMBER, fg_color=AMBER_BG)
+        self.bot_btn.configure(text=i18n.t("btn_bot_off", self.lang), fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
+        self.bot_badge.configure(text=i18n.t("bot_connecting", self.lang), text_color=AMBER, fg_color=AMBER_BG)
         logging.getLogger("watchdog").info("Đang kết nối Discord Bot...")
 
     def _set_bot_online(self, online: bool, name: str) -> None:
         if online:
-            self.bot_badge.configure(text="🤖 Bot: Online", text_color=GREEN, fg_color=GREEN_BG)
+            self.bot_badge.configure(text=i18n.t("bot_online", self.lang), text_color=GREEN, fg_color=GREEN_BG)
         else:
-            self.bot_badge.configure(text="🤖 Bot: Offline", text_color=MUTED, fg_color=INPUT_BG)
-            self.bot_btn.configure(text="🤖  Bật Bot", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.bot_badge.configure(text=i18n.t("bot_offline", self.lang), text_color=MUTED, fg_color=INPUT_BG)
+            self.bot_btn.configure(text=i18n.t("btn_bot_on", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
 
     def _resend_panel(self) -> None:
         if self.discord_ctrl.send_panel_now():
@@ -1213,7 +1235,7 @@ class WatchdogGUI:
         if self.worker_thread and self.worker_thread.is_alive():
             if self.stop_event:
                 self.stop_event.set()
-            self.toggle_btn.configure(text="▶  Bắt đầu giám sát", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.toggle_btn.configure(text=i18n.t("btn_start", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
             self.recover_btn.configure(state="disabled")
             self.start_ts = None
             return
@@ -1224,7 +1246,7 @@ class WatchdogGUI:
         self.start_ts = time.time()
         self.recovery_count = 0
 
-        self.toggle_btn.configure(text="⏹  Dừng giám sát", fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
+        self.toggle_btn.configure(text=i18n.t("btn_stop", self.lang), fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
         self.recover_btn.configure(state="normal")
 
         self.worker_thread = threading.Thread(
@@ -1244,6 +1266,15 @@ class WatchdogGUI:
     def _trigger_recover(self) -> None:
         if self.force_recover_event:
             self.force_recover_event.set()
+
+    def _on_language_change(self, display_name: str) -> None:
+        code = next((k for k, v in i18n.LANGUAGES.items() if v == display_name), "vi")
+        if code == self.lang:
+            return
+        cfg = watchdog.load_config()
+        cfg["language"] = code
+        watchdog.save_config(cfg)
+        self._restart_app()
 
     def _open_captures(self) -> None:
         watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
@@ -1290,14 +1321,14 @@ class WatchdogGUI:
 
     def _update_status(self, text: str, state: str) -> None:
         color_map = {
-            "running": (GREEN, GREEN_BG),
-            "recovering": (AMBER, AMBER_BG),
-            "stopped": (MUTED, INPUT_BG),
+            "running": (GREEN, GREEN_BG, i18n.t("status_running", self.lang)),
+            "recovering": (AMBER, AMBER_BG, i18n.t("status_recovering", self.lang)),
+            "stopped": (MUTED, INPUT_BG, i18n.t("status_stopped", self.lang)),
         }
-        fg, bg = color_map.get(state, (MUTED, INPUT_BG))
-        self.status_lbl.configure(text=f"● {text}", text_color=fg, fg_color=bg)
+        fg, bg, lbl_txt = color_map.get(state, (MUTED, INPUT_BG, f"● {text}"))
+        self.status_lbl.configure(text=lbl_txt, text_color=fg, fg_color=bg)
         if state == "stopped":
-            self.toggle_btn.configure(text="▶  Bắt đầu giám sát", fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.toggle_btn.configure(text=i18n.t("btn_start", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
             self.recover_btn.configure(state="disabled")
 
     def _inc_recovery(self) -> None:
@@ -1308,8 +1339,10 @@ class WatchdogGUI:
         self.kpi_roblox_val[1].configure(text=f"Ver: {ver}")
 
     def _update_procs(self, roblox_up: bool, app_up: bool) -> None:
-        self.kpi_roblox_val[0].configure(text="● Đang chạy" if roblox_up else "● Đã tắt", text_color=GREEN if roblox_up else RED)
-        self.kpi_tool_val[0].configure(text="● Đang chạy" if app_up else "● Đã tắt", text_color=GREEN if app_up else RED)
+        up_txt = i18n.t("kpi_up", self.lang)
+        down_txt = i18n.t("kpi_down", self.lang)
+        self.kpi_roblox_val[0].configure(text=up_txt if roblox_up else down_txt, text_color=GREEN if roblox_up else RED)
+        self.kpi_tool_val[0].configure(text=up_txt if app_up else down_txt, text_color=GREEN if app_up else RED)
 
     def _tick_ui(self) -> None:
         uptime_str = "00:00:00"
@@ -1319,7 +1352,7 @@ class WatchdogGUI:
             m, s = divmod(rem, 60)
             uptime_str = f"{h:02d}:{m:02d}:{s:02d}"
         self.kpi_uptime_val[0].configure(text=uptime_str)
-        self.kpi_uptime_val[1].configure(text=f"Hồi phục: {self.recovery_count} lần")
+        self.kpi_uptime_val[1].configure(text=i18n.t("kpi_recoveries", self.lang, n=self.recovery_count))
 
         ram_str = discord_bot.get_ram_usage_str().split(" ")[0]
         self.kpi_sys_val[0].configure(text=f"RAM: {ram_str}")
@@ -1333,15 +1366,15 @@ class WatchdogGUI:
             self.kpi_sys_val[1].configure(text=f"⏰ {self.shutdown_mode_label}: {cd_str}", text_color=AMBER)
             self.timer_big_lbl.configure(text=cd_str, text_color=AMBER)
             self.timer_sub_lbl.configure(
-                text=f"Đang hẹn {self.shutdown_mode_label} vào lúc {target_clock}", text_color=FG
+                text=i18n.t("timer_running", self.lang, mode=self.shutdown_mode_label, clock=target_clock), text_color=FG
             )
             if self.shutdown_total_secs > 0:
                 ratio = max(0.0, min(1.0, 1.0 - left / self.shutdown_total_secs))
                 self.timer_progress.set(ratio)
         else:
-            self.kpi_sys_val[1].configure(text="Chưa hẹn giờ", text_color=MUTED)
+            self.kpi_sys_val[1].configure(text=i18n.t("kpi_no_timer", self.lang), text_color=MUTED)
             self.timer_big_lbl.configure(text="00:00:00", text_color=MUTED)
-            self.timer_sub_lbl.configure(text="Chưa có lịch hẹn giờ nào đang chạy.", text_color=MUTED)
+            self.timer_sub_lbl.configure(text=i18n.t("timer_idle", self.lang), text_color=MUTED)
             self.timer_progress.set(0)
 
         self.root.after(1000, self._tick_ui)

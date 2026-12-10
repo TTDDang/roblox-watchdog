@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 from PIL import ImageDraw, ImageGrab
 
+import i18n
 import roblox_updater
 import watchdog
 
@@ -327,6 +328,14 @@ class ControlPanelView(discord.ui.View):
     def __init__(self, controller: "DiscordController"):
         super().__init__(timeout=None)
         self.controller = controller
+        lang = i18n.get_active_lang()
+        self.btn_screenshot.label = i18n.t("dc_btn_shot", lang)
+        self.btn_grid_screenshot.label = i18n.t("dc_btn_grid", lang)
+        self.btn_refresh.label = i18n.t("dc_btn_refresh", lang)
+        self.btn_logs.label = i18n.t("dc_btn_logs", lang)
+        self.btn_toggle.label = i18n.t("dc_btn_toggle", lang)
+        self.btn_recover.label = i18n.t("dc_btn_recover", lang)
+        self.btn_kill_apps.label = i18n.t("dc_btn_kill", lang)
         self.add_item(SystemActionSelect(controller))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
@@ -579,16 +588,20 @@ class DiscordController:
             m, s = divmod(rem, 60)
             uptime_str = f"{h:02d}:{m:02d}:{s:02d}"
 
+        lang = i18n.get_active_lang()
+        run_txt = i18n.t("dc_running", lang)
+        stop_txt = i18n.t("dc_stopped", lang)
+        off_txt = i18n.t("dc_off", lang)
         color = 0x22C55E if (wd_running and rb_up and ap_up) else (0xF59E0B if wd_running else 0x52525B)
         embed = discord.Embed(
-            title=title,
-            description=f"Máy tính: **`{pc_name}`** • Phiên bản Roblox: **`{self.gui.roblox_version}`**",
+            title=i18n.t("dc_panel_title", lang) if "Bảng điều khiển" in title else title,
+            description=f"PC: **`{pc_name}`** • Roblox: **`{self.gui.roblox_version}`**",
             color=color,
             timestamp=discord.utils.utcnow(),
         )
-        embed.add_field(name="🛡️ Watchdog", value="🟢 Đang chạy" if wd_running else "⚪ Đã dừng", inline=True)
-        embed.add_field(name="🎮 Roblox", value="🟢 Đang chạy" if rb_up else "🔴 Tắt", inline=True)
-        embed.add_field(name="🔧 Tool riêng", value="🟢 Đang chạy" if ap_up else "🔴 Tắt", inline=True)
+        embed.add_field(name="🛡️ Watchdog", value=run_txt if wd_running else stop_txt, inline=True)
+        embed.add_field(name="🎮 Roblox", value=run_txt if rb_up else off_txt, inline=True)
+        embed.add_field(name="🔧 Companion App", value=run_txt if ap_up else off_txt, inline=True)
 
         embed.add_field(name="⏱️ Uptime", value=f"`{uptime_str}`", inline=True)
         embed.add_field(name="🔄 Hồi phục", value=f"`{self.gui.recovery_count} lần`", inline=True)

@@ -17,6 +17,7 @@ A lightweight Windows automation utility built with Python, Win32 API (`ctypes`)
 
 ### 2. Modern Desktop UI & System Tray (`gui.py`)
 - **Sidebar Dark UI (`CustomTkinter`):** 4 live KPI cards (process states, uptime, recovery count, RAM usage via `GlobalMemoryStatusEx`) and real-time color-coded logs.
+- **Multi-language UI (5 Languages):** Instant switching between **Tiếng Việt**, **English**, **中文 (简体)**, **Español**, and **Português** (`i18n.py`) across both the Desktop UI and Discord Control Panel.
 - **Interactive Coordinate Picker (`🎯`):** Translucent fullscreen overlay that captures exact DPI-aware cursor coordinates (`GetCursorPos`) without clicking through to underlying apps.
 - **Multi-Profile Support:** Save, switch, and delete per-app configurations (paths, wait timings, click sequences).
 - **Custom Power Timer:** Dedicated countdown (`HH:MM` or minutes) supporting **Shutdown**, **Restart**, or **Stop Target Apps Only**, synchronized with Discord.
@@ -40,6 +41,7 @@ roblox-watchdog/
 ├── gui.py               # CustomTkinter dark sidebar GUI, coordinate picker, timer & System Tray
 ├── discord_bot.py       # Discord Bot persistent UI views, modals, slash commands & grid overlay
 ├── roblox_updater.py    # Official CDN manifest downloader with MD5 verification & safe cleanup
+├── i18n.py              # Multi-language dictionary (vi, en, zh, es, pt)
 ├── start_watchdog.bat   # Windows launcher (requests elevation and starts pythonw gui.py)
 ├── config.example.json  # Template configuration (copy to config.json; secrets excluded by .gitignore)
 ├── requirements.txt     # Python dependencies
