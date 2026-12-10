@@ -574,10 +574,11 @@ class DiscordController:
     def build_status_embed(self, title: str, screenshot_name: str | None = None) -> discord.Embed:
         procs = watchdog.get_running_processes()
         cfg = watchdog.load_config()
-        app_proc = (cfg.get("my_app_process_name") or "").strip().lower()
+        roblox_only = watchdog.is_roblox_only(cfg)
+        app_proc = "" if roblox_only else (cfg.get("my_app_process_name") or "").strip().lower()
 
         rb_up = watchdog.ROBLOX_PROCESS.lower() in procs
-        ap_up = bool(app_proc and app_proc in procs)
+        ap_up = True if roblox_only else bool(app_proc and app_proc in procs)
         wd_running = bool(self.gui.worker_thread and self.gui.worker_thread.is_alive())
         pc_name = os.environ.get("COMPUTERNAME", "PC")
 
@@ -592,6 +593,7 @@ class DiscordController:
         run_txt = i18n.t("dc_running", lang)
         stop_txt = i18n.t("dc_stopped", lang)
         off_txt = i18n.t("dc_off", lang)
+        tool_val = i18n.t("dc_skipped", lang) if roblox_only else (run_txt if ap_up else off_txt)
         color = 0x22C55E if (wd_running and rb_up and ap_up) else (0xF59E0B if wd_running else 0x52525B)
         embed = discord.Embed(
             title=i18n.t("dc_panel_title", lang) if "Bảng điều khiển" in title else title,
@@ -601,7 +603,7 @@ class DiscordController:
         )
         embed.add_field(name="🛡️ Watchdog", value=run_txt if wd_running else stop_txt, inline=True)
         embed.add_field(name="🎮 Roblox", value=run_txt if rb_up else off_txt, inline=True)
-        embed.add_field(name="🔧 Companion App", value=run_txt if ap_up else off_txt, inline=True)
+        embed.add_field(name="🔧 Companion App", value=tool_val, inline=True)
 
         embed.add_field(name="⏱️ Uptime", value=f"`{uptime_str}`", inline=True)
         embed.add_field(name="🔄 Hồi phục", value=f"`{self.gui.recovery_count} lần`", inline=True)

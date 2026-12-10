@@ -39,6 +39,8 @@
   "webhook_attach_error_image": true,
   "periodic_report_mins": 60,
   "freeze_detect_mins": 10,
+  "roblox_only_mode": false,
+  "anti_afk_mins": 0,
   "auto_start_watchdog": false,
   "start_minimized": false,
   "discord_webhook_url": "",

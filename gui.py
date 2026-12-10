@@ -553,6 +553,7 @@ class WatchdogGUI:
         self.update_interval_var = tk.StringVar()
         self.report_mins_var = tk.StringVar()
         self.freeze_mins_var = tk.StringVar()
+        self.anti_afk_var = tk.StringVar()
         self.game_xy_var = tk.StringVar()
         self.play_xy_var = tk.StringVar()
 
@@ -590,6 +591,7 @@ class WatchdogGUI:
             ("Check Update (s):", self.update_interval_var),
             ("Báo cáo định kỳ (p):", self.report_mins_var),
             ("Kẹt khung hình (p):", self.freeze_mins_var),
+            (i18n.t("lbl_anti_afk", self.lang), self.anti_afk_var),
         )):
             r, c = divmod(idx, 3)
             cell = ctk.CTkFrame(t_grid, fg_color="transparent")
@@ -603,6 +605,7 @@ class WatchdogGUI:
         sw_grid = ctk.CTkFrame(sw_card, fg_color="transparent")
         sw_grid.pack(fill="x", padx=16, pady=12)
 
+        self.roblox_only_var = tk.BooleanVar()
         self.close_vn_var = tk.BooleanVar()
         self.auto_attach_var = tk.BooleanVar()
         self.check_log_var = tk.BooleanVar()
@@ -614,6 +617,7 @@ class WatchdogGUI:
         self.win_startup_var = tk.BooleanVar()
 
         switches = [
+            (i18n.t("sw_roblox_only", self.lang), self.roblox_only_var),
             ("Tự đóng popup Roblox VN", self.close_vn_var),
             ("Tự bấm Attach", self.auto_attach_var),
             ("Quét log mất kết nối", self.check_log_var),
@@ -794,11 +798,13 @@ class WatchdogGUI:
         self.update_interval_var.set(str(cfg.get("update_check_interval_sec", 60)))
         self.report_mins_var.set(str(cfg.get("periodic_report_mins", 60)))
         self.freeze_mins_var.set(str(cfg.get("freeze_detect_mins", 10)))
+        self.anti_afk_var.set(str(cfg.get("anti_afk_mins", 0)))
         clicks = cfg.get("roblox_join_clicks") or []
         if len(clicks) >= 1:
             self.game_xy_var.set(f"{clicks[0].get('x', 192)}, {clicks[0].get('y', 945)}")
         if len(clicks) >= 2:
             self.play_xy_var.set(f"{clicks[1].get('x', 905)}, {clicks[1].get('y', 268)}")
+        self.roblox_only_var.set(bool(cfg.get("roblox_only_mode", False)))
         self.close_vn_var.set(bool(cfg.get("close_vn_popup", True)))
         self.auto_attach_var.set(bool(cfg.get("auto_click_attach", True)))
         self.check_log_var.set(bool(cfg.get("check_roblox_disconnect_log", True)))
@@ -971,8 +977,7 @@ class WatchdogGUI:
             cfg["roblox_exe_path"] = self.roblox_path_var.get().strip()
             app_path = self.app_path_var.get().strip()
             cfg["my_app_path"] = app_path
-            if app_path:
-                cfg["my_app_process_name"] = Path(app_path).name
+            cfg["my_app_process_name"] = Path(app_path).name if app_path else ""
             cfg["roblox_startup_wait_sec"] = max(1, int(self.roblox_startup_var.get().strip()))
             cfg["wait_after_roblox_sec"] = max(1, int(self.wait_game_var.get().strip()))
             cfg["wait_after_app_launch_sec"] = max(1, int(self.wait_attach_var.get().strip()))
@@ -981,6 +986,7 @@ class WatchdogGUI:
             cfg["update_check_interval_sec"] = max(10, int(self.update_interval_var.get().strip()))
             cfg["periodic_report_mins"] = max(0, int(self.report_mins_var.get().strip() or 0))
             cfg["freeze_detect_mins"] = max(0, int(self.freeze_mins_var.get().strip() or 0))
+            cfg["anti_afk_mins"] = max(0, int(self.anti_afk_var.get().strip() or 0))
 
             gx, gy = self._parse_xy(self.game_xy_var.get(), (192, 945))
             px, py = self._parse_xy(self.play_xy_var.get(), (905, 268))
@@ -991,6 +997,7 @@ class WatchdogGUI:
             clicks[1].update({"x": px, "y": py, "wait_sec": clicks[1].get("wait_sec", 2)})
             cfg["roblox_join_clicks"] = clicks
 
+            cfg["roblox_only_mode"] = self.roblox_only_var.get()
             cfg["close_vn_popup"] = self.close_vn_var.get()
             cfg["auto_click_attach"] = self.auto_attach_var.get()
             cfg["check_roblox_disconnect_log"] = self.check_log_var.get()
@@ -1338,11 +1345,14 @@ class WatchdogGUI:
         self.roblox_version = ver
         self.kpi_roblox_val[1].configure(text=f"Ver: {ver}")
 
-    def _update_procs(self, roblox_up: bool, app_up: bool) -> None:
+    def _update_procs(self, roblox_up: bool, app_up: bool | None) -> None:
         up_txt = i18n.t("kpi_up", self.lang)
         down_txt = i18n.t("kpi_down", self.lang)
         self.kpi_roblox_val[0].configure(text=up_txt if roblox_up else down_txt, text_color=GREEN if roblox_up else RED)
-        self.kpi_tool_val[0].configure(text=up_txt if app_up else down_txt, text_color=GREEN if app_up else RED)
+        if app_up is None:
+            self.kpi_tool_val[0].configure(text=i18n.t("kpi_skipped", self.lang), text_color=MUTED)
+        else:
+            self.kpi_tool_val[0].configure(text=up_txt if app_up else down_txt, text_color=GREEN if app_up else RED)
 
     def _tick_ui(self) -> None:
         uptime_str = "00:00:00"

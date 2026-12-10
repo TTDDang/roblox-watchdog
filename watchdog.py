@@ -642,11 +642,12 @@ def recover(
     kill_process_name(WERFAULT_PROCESS)
     kill_process_name(ROBLOX_PROCESS)
 
-    if tracked_app_pid:
-        kill_pid(tracked_app_pid)
-    app_proc_name = (cfg.get("my_app_process_name") or "").strip()
-    if app_proc_name and app_proc_name.lower() not in ("python.exe", "pythonw.exe", "cmd.exe"):
-        kill_process_name(app_proc_name)
+    if not is_roblox_only(cfg):
+        if tracked_app_pid:
+            kill_pid(tracked_app_pid)
+        app_proc_name = (cfg.get("my_app_process_name") or "").strip()
+        if app_proc_name and app_proc_name.lower() not in ("python.exe", "pythonw.exe", "cmd.exe"):
+            kill_process_name(app_proc_name)
 
     if _interruptible_sleep(3, stop_event):
         return None, time.time()
@@ -662,7 +663,9 @@ def recover(
     if _interruptible_sleep(wait_sec, stop_event):
         return None, session_start
 
-    # 4. Relaunch user's app and click Attach
+    # 4. Relaunch companion app and click Attach (skipped in Roblox-only mode)
+    if is_roblox_only(cfg):
+        return None, session_start
     new_pid = launch_my_app(cfg, logger)
     click_attach_button(cfg, logger, stop_event=stop_event)
     return new_pid, session_start
@@ -770,6 +773,19 @@ def send_discord_webhook(
         if logger:
             logger.warning(f"Không gửi được Discord Webhook: {exc}")
         return False
+
+
+def is_roblox_only(cfg: dict) -> bool:
+    return bool(cfg.get("roblox_only_mode", False))
+
+
+def get_foreground_pid() -> int:
+    fg_hwnd = user32.GetForegroundWindow()
+    if not fg_hwnd:
+        return 0
+    fg_pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+    return fg_pid.value
 
 
 def _interruptible_sleep(seconds: float, stop_event: threading.Event | None) -> bool:
@@ -894,9 +910,9 @@ def run_watchdog(
     last_update_check = 0.0
     last_report_ts = time.time()
     last_freeze_check = time.time()
+    last_anti_afk = time.time()
     last_freeze_thumb = None
     start_ts_local = time.time()
-    recovery_count_local = 0
     if cfg.get("check_roblox_update", True):
         baseline_ver = fetch_roblox_client_version()
         last_update_check = time.time()
@@ -919,7 +935,8 @@ def run_watchdog(
     if cfg.get("launch_on_start", True):
         procs = get_running_processes()
         roblox_up = ROBLOX_PROCESS.lower() in procs
-        app_up = bool(app_proc_name and app_proc_name in procs)
+        roblox_only = is_roblox_only(cfg)
+        app_up = True if roblox_only else bool(app_proc_name and app_proc_name in procs)
         if not roblox_up or not app_up:
             logger.info("Roblox hoặc tool riêng chưa chạy -> Tiến hành khởi động ban đầu.")
             set_status("ĐANG KHỞI ĐỘNG GAME...", "recovering")
@@ -935,7 +952,8 @@ def run_watchdog(
             interval = max(2, int(cfg.get("check_interval_sec", 5)))
             hang_threshold = max(1, int(cfg.get("hang_threshold_checks", 3)))
             keywords = cfg.get("error_window_keywords") or []
-            app_proc_name = (cfg.get("my_app_process_name") or "").strip().lower()
+            roblox_only = is_roblox_only(cfg)
+            app_proc_name = "" if roblox_only else (cfg.get("my_app_process_name") or "").strip().lower()
             check_log = bool(cfg.get("check_roblox_disconnect_log", True))
 
             procs = get_running_processes()
@@ -944,13 +962,14 @@ def run_watchdog(
             roblox_pids = set(procs.get(ROBLOX_PROCESS.lower(), []))
             werfault_pids = set(procs.get(WERFAULT_PROCESS.lower(), []))
             my_app_pids: set[int] = set()
-            if tracked_app_pid and any(tracked_app_pid in pids for pids in procs.values()):
-                my_app_pids.add(tracked_app_pid)
-            if app_proc_name:
-                my_app_pids.update(procs.get(app_proc_name, []))
+            if not roblox_only:
+                if tracked_app_pid and any(tracked_app_pid in pids for pids in procs.values()):
+                    my_app_pids.add(tracked_app_pid)
+                if app_proc_name:
+                    my_app_pids.update(procs.get(app_proc_name, []))
 
             if on_proc_state:
-                on_proc_state(bool(roblox_pids), bool(my_app_pids))
+                on_proc_state(bool(roblox_pids), None if roblox_only else bool(my_app_pids))
 
             if force_recover_event and force_recover_event.is_set():
                 force_recover_event.clear()
@@ -991,8 +1010,8 @@ def run_watchdog(
                     break
                 continue
 
-            # 3. Check if user's app crashed/closed
-            if not my_app_pids and (cfg.get("my_app_path") or "").strip():
+            # 3. Check if companion app crashed/closed (only when not in Roblox-only mode)
+            if not roblox_only and not my_app_pids and (cfg.get("my_app_path") or "").strip():
                 if "Path\\To\\YourTool" not in cfg.get("my_app_path", ""):
                     logger.warning("Tool riêng đã bị tắt/crash. Khởi động lại toàn bộ...")
                     if do_recover([], "My app process missing", windows):
@@ -1039,11 +1058,7 @@ def run_watchdog(
             freeze_mins = int(cfg.get("freeze_detect_mins", 0))
             if freeze_mins > 0 and (time.time() - last_freeze_check >= freeze_mins * 60):
                 last_freeze_check = time.time()
-                fg_hwnd = user32.GetForegroundWindow()
-                fg_pid = wintypes.DWORD()
-                if fg_hwnd:
-                    user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
-                if fg_pid.value not in roblox_pids:
+                if get_foreground_pid() not in roblox_pids:
                     # User is tabbed into another app -> skip freeze check and reset baseline
                     last_freeze_thumb = None
                 else:
@@ -1058,7 +1073,15 @@ def run_watchdog(
                             continue
                     last_freeze_thumb = thumb
 
-            # 7. Periodic Auto-Report to Discord Webhook (optional: periodic_report_mins > 0)
+            # 7. Anti-AFK gentle Space tap (optional: anti_afk_mins > 0, only when Roblox is foreground)
+            anti_afk_mins = int(cfg.get("anti_afk_mins", 0))
+            if anti_afk_mins > 0 and (time.time() - last_anti_afk >= anti_afk_mins * 60):
+                last_anti_afk = time.time()
+                if get_foreground_pid() in roblox_pids:
+                    press_key("space")
+                    logger.info(f"🕹️ Anti-AFK ({anti_afk_mins}p): Đã nhấn phím Space giữ kết nối.")
+
+            # 8. Periodic Auto-Report to Discord Webhook (optional: periodic_report_mins > 0)
             report_mins = int(cfg.get("periodic_report_mins", 0))
             webhook_url = (cfg.get("discord_webhook_url") or "").strip()
             if report_mins > 0 and webhook_url and (time.time() - last_report_ts >= report_mins * 60):
@@ -1067,10 +1090,11 @@ def run_watchdog(
                 h, rem = divmod(elapsed, 3600)
                 m, s = divmod(rem, 60)
                 rep_png = capture_evidence("Periodic report", windows, logger)
+                tool_stat = "⚪ Bỏ qua" if roblox_only else ("🟢 Bật" if my_app_pids else "🔴 Tắt")
                 send_discord_webhook(
                     webhook_url,
                     f"📊 **Báo cáo định kỳ Roblox Watchdog**\n"
-                    f"• Uptime: `{h:02d}:{m:02d}:{s:02d}` | Roblox: `🟢 Bật` | Tool: `🟢 Bật`",
+                    f"• Uptime: `{h:02d}:{m:02d}:{s:02d}` | Roblox: `🟢 Bật` | Tool: `{tool_stat}`",
                     logger,
                     image_path=rep_png,
                 )
@@ -1083,46 +1107,6 @@ def run_watchdog(
             break
         except Exception as exc:
             logger.error(f"Lỗi trong vòng lặp Watchdog: {exc}")
-            # 6. Visual Freeze Detector (only checks when Roblox is the active foreground window)
-            freeze_mins = int(cfg.get("freeze_detect_mins", 0))
-            if freeze_mins > 0 and (time.time() - last_freeze_check >= freeze_mins * 60):
-                last_freeze_check = time.time()
-                fg_hwnd = user32.GetForegroundWindow()
-                fg_pid = wintypes.DWORD()
-                if fg_hwnd:
-                    user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
-                if fg_pid.value not in roblox_pids:
-                    # User is tabbed into another app -> skip freeze check and reset baseline
-                    last_freeze_thumb = None
-                else:
-                    thumb = capture_screen_thumbnail()
-                    if thumb is not None and last_freeze_thumb is not None:
-                        import numpy as np
-                        diff = float(np.mean(np.abs(thumb - last_freeze_thumb)))
-                        if diff < 1.2:
-                            logger.warning(f"Phát hiện kẹt khung hình suốt {freeze_mins} phút (diff={diff:.2f}). Khôi phục...")
-                            if do_recover([], f"Visual freeze ({freeze_mins}m, diff={diff:.2f})", windows):
-                                break
-                            continue
-                    last_freeze_thumb = thumb
-
-            # 7. Periodic Auto-Report to Discord Webhook (optional: periodic_report_mins > 0)
-            report_mins = int(cfg.get("periodic_report_mins", 0))
-            webhook_url = (cfg.get("discord_webhook_url") or "").strip()
-            if report_mins > 0 and webhook_url and (time.time() - last_report_ts >= report_mins * 60):
-                last_report_ts = time.time()
-                elapsed = int(time.time() - start_ts_local)
-                h, rem = divmod(elapsed, 3600)
-                m, s = divmod(rem, 60)
-                rep_png = capture_evidence("Periodic report", windows, logger)
-                send_discord_webhook(
-                    webhook_url,
-                    f"📊 **Báo cáo định kỳ Roblox Watchdog**\n"
-                    f"• Uptime: `{h:02d}:{m:02d}:{s:02d}` | Roblox: `🟢 Bật` | Tool: `🟢 Bật`",
-                    logger,
-                    image_path=rep_png,
-                )
-
             if _interruptible_sleep(interval, stop_event):
                 break
 

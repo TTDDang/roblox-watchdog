@@ -104,5 +104,12 @@ class TestI18n(unittest.TestCase):
             self.assertTrue(i18n.t("btn_start", lang=code))
 
 
+class TestRobloxOnlyMode(unittest.TestCase):
+    def test_is_roblox_only_flag(self):
+        self.assertFalse(watchdog.is_roblox_only({}))
+        self.assertFalse(watchdog.is_roblox_only({"roblox_only_mode": False}))
+        self.assertTrue(watchdog.is_roblox_only({"roblox_only_mode": True}))
+
+
 if __name__ == "__main__":
     unittest.main()

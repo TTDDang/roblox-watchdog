@@ -9,6 +9,7 @@ A lightweight Windows automation utility built with Python, Win32 API (`ctypes`)
 ## Key Features
 
 ### 1. Automated Watchdog & Crash Recovery (`watchdog.py`)
+- **Roblox-Only Mode & Anti-AFK:** Supervise Roblox cleanly without any companion executable (`roblox_only_mode`), plus an optional foreground-guarded Anti-AFK (`anti_afk_mins`) to prevent 20-minute idle disconnects.
 - **Multi-signal fault detection:** Monitors target processes (`tasklist`), Windows Error Reporting (`WerFault.exe`), error dialog titles (`EnumWindows`), hung windows (`IsHungAppWindow` / `SendMessageTimeoutW`), and application logs.
 - **Foreground-aware Visual Freeze Detector:** Periodically compares downscaled grayscale screen thumbnails (`PIL` + `numpy`) to catch silent loading-screen freezes—automatically skipped whenever the user Alt-Tabs into another application (`GetForegroundWindow`).
 - **Network-aware Recovery:** Verifies connectivity before attempting recovery so temporary Wi-Fi drops don't cause endless relaunch loops.
