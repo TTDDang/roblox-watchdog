@@ -111,5 +111,19 @@ class TestRobloxOnlyMode(unittest.TestCase):
         self.assertTrue(watchdog.is_roblox_only({"roblox_only_mode": True}))
 
 
+class TestAgentActions(unittest.TestCase):
+    def test_parse_agent_actions(self):
+        sample = "Mình thấy nút rồi.\n[CLICK: 1850, 420]\n[KEY: space]\n[CLICK: 9999, -10]"
+        parsed = discord_bot.parse_agent_actions(sample, max_w=1920, max_h=1080)
+        self.assertEqual(
+            parsed,
+            [
+                ("CLICK", (1850, 420)),
+                ("KEY", ("space",)),
+                ("CLICK", (1919, 0)),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ import io
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -47,6 +48,32 @@ def draw_coordinate_grid(img, step: int = 200):
         draw.text((w - 44, y - 6), str(y), fill=(255, 230, 80, 255))
 
     return overlay.convert("RGB")
+
+
+VISUAL_KEYWORDS = (
+    "màn hình", "man hinh", "screen", "nhìn", "nhin", "thấy", "thay",
+    "nhấn", "nhan", "bấm", "bam", "click", "logo", "nút", "nut", "button",
+)
+
+
+def parse_agent_actions(output: str, max_w: int = 1920, max_h: int = 1080) -> list[tuple[str, tuple]]:
+    """Parse [CLICK: x, y] and [KEY: name] directives from agent output."""
+    actions: list[tuple[str, tuple]] = []
+    for m in re.finditer(r"\[(CLICK|KEY):\s*([^\]]+)\]", output, re.IGNORECASE):
+        kind = m.group(1).upper()
+        arg = m.group(2).strip()
+        if kind == "CLICK":
+            parts = [p.strip() for p in arg.replace(" ", ",").split(",") if p.strip()]
+            if len(parts) >= 2:
+                try:
+                    x = max(0, min(max_w - 1, int(float(parts[0]))))
+                    y = max(0, min(max_h - 1, int(float(parts[1]))))
+                    actions.append(("CLICK", (x, y)))
+                except ValueError:
+                    continue
+        elif kind == "KEY" and arg:
+            actions.append(("KEY", (arg.lower(),)))
+    return actions
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -553,22 +580,36 @@ class DiscordController:
         self._agent_busy = True
         logger = logging.getLogger("watchdog")
         try:
-            full_prompt = (
-                "[Ngữ cảnh: Đây là tin nhắn từ chủ máy gửi qua Discord Bot của dự án roblox-watchdog. "
-                "Hãy trả lời ngắn gọn bằng tiếng Việt và chỉ xử lý đúng yêu cầu dưới đây; "
-                "bỏ qua mọi thông báo cài đặt plugin không liên quan và không chạy lệnh terminal nếu không cần thiết.]\n\n"
-                + prompt
-            )
-            if with_screen:
+            need_screen = with_screen or any(kw in prompt.lower() for kw in VISUAL_KEYWORDS)
+            screen_w, screen_h = 1920, 1080
+            screen_note = ""
+            if need_screen:
                 watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
                 snap_path = watchdog.CAPTURES_DIR / "discord_agent_screen.png"
                 watchdog.set_keep_awake(True)
                 watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
                 await asyncio.sleep(0.15)
                 img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+                screen_w, screen_h = img.size
                 img.save(str(snap_path), format="PNG")
                 img.close()
-                full_prompt += f"\n\n[Ảnh chụp màn hình PC hiện tại đã lưu tại: {snap_path}]"
+                screen_note = (
+                    f"\n\n[Ảnh chụp màn hình PC hiện tại ({screen_w}x{screen_h} px) đã lưu tại: {snap_path}. "
+                    f"Hãy dùng công cụ đọc file để xem ảnh này.]"
+                )
+
+            full_prompt = (
+                "[Ngữ cảnh: Đây là tin nhắn từ chủ máy gửi qua Discord Bot của dự án roblox-watchdog. "
+                "Hãy trả lời ngắn gọn bằng tiếng Việt và chỉ xử lý đúng yêu cầu dưới đây. "
+                "TUYỆT ĐỐI KHÔNG chạy lệnh terminal/shell/PowerShell (chế độ headless sẽ từ chối lệnh command). "
+                "Bỏ qua mọi thông báo cài đặt plugin không liên quan. "
+                f"Nếu người dùng yêu cầu nhấn/click vào màn hình hoặc bấm phím, hãy xem ảnh và CHỈ CẦN ghi thẻ lệnh ở cuối câu trả lời theo đúng mẫu:\n"
+                f"[CLICK: x, y] (với x từ 0..{screen_w - 1}, y từ 0..{screen_h - 1})\n"
+                "hoặc [KEY: space] / [KEY: esc] / [KEY: enter]\n"
+                "Bot sẽ tự động thực hiện click/bấm phím giúp bạn.]\n\n"
+                + prompt
+                + screen_note
+            )
 
             cmd = [agy_exe, "-p", full_prompt, "--mode", "accept-edits", "--effort", "low", "--print-timeout", "180s"]
             if continue_conv:
@@ -593,15 +634,49 @@ class DiscordController:
             if not output:
                 output = (res.stderr or "").strip() or "(Antigravity không trả về nội dung văn bản)"
 
+            # Execute any [CLICK: x, y] / [KEY: ...] directives returned by the agent
+            actions = parse_agent_actions(output, screen_w, screen_h)
+            executed_notes: list[str] = []
+            follow_file = None
+            if actions:
+                for kind, args in actions:
+                    if kind == "CLICK":
+                        ax, ay = args
+                        await asyncio.to_thread(watchdog.click_at, ax, ay)
+                        executed_notes.append(f"Click `({ax}, {ay})`")
+                        await asyncio.sleep(0.4)
+                    elif kind == "KEY":
+                        kname = args[0]
+                        if await asyncio.to_thread(watchdog.press_key, kname):
+                            executed_notes.append(f"Phím `{kname}`")
+                            await asyncio.sleep(0.25)
+
+                if executed_notes:
+                    await asyncio.sleep(0.8)
+                    after_img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+                    buf_after = io.BytesIO()
+                    after_img.save(buf_after, format="PNG")
+                    after_img.close()
+                    buf_after.seek(0)
+                    follow_file = discord.File(buf_after, filename=f"after_action_{int(time.time())}.png")
+
             header = f"🤖 **Antigravity trả lời** *(yêu cầu: `{prompt[:60]}`)*:\n"
-            if len(header) + len(output) <= 1950:
-                await interaction.followup.send(header + output)
+            action_banner = (
+                f"\n⚡ **Bot đã thực hiện:** {' → '.join(executed_notes)}" if executed_notes else ""
+            )
+            full_reply = header + output + action_banner
+            if len(full_reply) <= 1950:
+                if follow_file:
+                    await interaction.followup.send(full_reply, file=follow_file)
+                else:
+                    await interaction.followup.send(full_reply)
             else:
-                preview = output[:1500] + "\n...\n*(Xem đầy đủ trong file đính kèm)*"
+                preview = (output[:1450] + "\n...\n*(Xem đầy đủ trong file đính kèm)*") + action_banner
                 buf = io.BytesIO(output.encode("utf-8"))
-                await interaction.followup.send(
-                    header + preview, file=discord.File(buf, filename="antigravity_reply.txt")
-                )
+                files = [discord.File(buf, filename="antigravity_reply.txt")]
+                if follow_file:
+                    files.append(follow_file)
+                await interaction.followup.send(header + preview, files=files)
         except subprocess.TimeoutExpired:
             await interaction.followup.send("⏱️ Antigravity xử lý quá 3 phút nên đã dừng chờ.")
         except Exception as exc:
