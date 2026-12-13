@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import discord
+from discord import app_commands
 from discord.ext import commands
 from PIL import ImageDraw, ImageGrab
 
@@ -53,13 +54,14 @@ def draw_coordinate_grid(img, step: int = 200):
 VISUAL_KEYWORDS = (
     "màn hình", "man hinh", "screen", "nhìn", "nhin", "thấy", "thay",
     "nhấn", "nhan", "bấm", "bam", "click", "logo", "nút", "nut", "button",
+    "lướt", "luot", "cuộn", "cuon", "scroll",
 )
 
 
 def parse_agent_actions(output: str, max_w: int = 1920, max_h: int = 1080) -> list[tuple[str, tuple]]:
-    """Parse [CLICK: x, y] and [KEY: name] directives from agent output."""
+    """Parse [CLICK: x, y], [KEY: name], and [SCROLL: x, y, clicks] directives."""
     actions: list[tuple[str, tuple]] = []
-    for m in re.finditer(r"\[(CLICK|KEY):\s*([^\]]+)\]", output, re.IGNORECASE):
+    for m in re.finditer(r"\[(CLICK|KEY|SCROLL):\s*([^\]]+)\]", output, re.IGNORECASE):
         kind = m.group(1).upper()
         arg = m.group(2).strip()
         if kind == "CLICK":
@@ -73,6 +75,18 @@ def parse_agent_actions(output: str, max_w: int = 1920, max_h: int = 1080) -> li
                     continue
         elif kind == "KEY" and arg:
             actions.append(("KEY", (arg.lower(),)))
+        elif kind == "SCROLL":
+            parts = [p.strip() for p in arg.replace(" ", ",").split(",") if p.strip()]
+            try:
+                if len(parts) == 1:
+                    actions.append(("SCROLL", (None, None, int(float(parts[0])))))
+                elif len(parts) >= 3:
+                    x = max(0, min(max_w - 1, int(float(parts[0]))))
+                    y = max(0, min(max_h - 1, int(float(parts[1]))))
+                    clicks = int(float(parts[2]))
+                    actions.append(("SCROLL", (x, y, clicks)))
+            except ValueError:
+                continue
     return actions
 
 
@@ -206,9 +220,9 @@ class ShutdownTimerModal(discord.ui.Modal, title="⏰ Custom Shutdown / Hẹn gi
         )
 
 
-class RemoteInputModal(discord.ui.Modal, title="🖱️ Click / Gửi phím từ xa"):
+class RemoteInputModal(discord.ui.Modal, title="🖱️ Click / Phím / Cuộn từ xa"):
     click_xy = discord.ui.TextInput(
-        label="Tọa độ Click (x, y) (tùy chọn)",
+        label="Tọa độ (x, y) (tùy chọn)",
         placeholder="Ví dụ: 960, 540",
         required=False,
         max_length=20,
@@ -219,6 +233,12 @@ class RemoteInputModal(discord.ui.Modal, title="🖱️ Click / Gửi phím từ
         required=False,
         max_length=15,
     )
+    scroll_val = discord.ui.TextInput(
+        label="Cuộn chuột (+ lên / - xuống) (tùy chọn)",
+        placeholder="Ví dụ: -5 (lướt xuống 5 nấc) hoặc 5 (lướt lên 5 nấc)",
+        required=False,
+        max_length=10,
+    )
 
     def __init__(self, controller: "DiscordController"):
         super().__init__()
@@ -227,27 +247,41 @@ class RemoteInputModal(discord.ui.Modal, title="🖱️ Click / Gửi phím từ
     async def on_submit(self, interaction: discord.Interaction):
         xy_str = self.click_xy.value.strip()
         key_str = self.key_name.value.strip()
+        scroll_str = self.scroll_val.value.strip()
         actions_done: list[str] = []
 
+        sx, sy = None, None
         if xy_str:
             try:
                 parts = [p.strip() for p in xy_str.replace(" ", ",").split(",") if p.strip()]
-                x, y = int(parts[0]), int(parts[1])
-                watchdog.click_at(x, y)
-                actions_done.append(f"Click `({x}, {y})`")
+                sx, sy = int(parts[0]), int(parts[1])
             except Exception:
                 await interaction.response.send_message("❌ Tọa độ sai định dạng. Ví dụ đúng: `960, 540`", ephemeral=True)
                 return
 
+        if scroll_str:
+            try:
+                clicks = int(scroll_str)
+                await asyncio.to_thread(watchdog.scroll_at, sx, sy, clicks)
+                dir_txt = "lên" if clicks > 0 else "xuống"
+                pos_txt = f" tại `({sx}, {sy})`" if sx is not None else ""
+                actions_done.append(f"Lướt {dir_txt} {abs(clicks)} nấc{pos_txt}")
+            except ValueError:
+                await interaction.response.send_message("❌ Số nấc cuộn phải là số nguyên (vd: `-5` hoặc `5`).", ephemeral=True)
+                return
+        elif sx is not None and sy is not None:
+            await asyncio.to_thread(watchdog.click_at, sx, sy)
+            actions_done.append(f"Click `({sx}, {sy})`")
+
         if key_str:
-            if watchdog.press_key(key_str):
+            if await asyncio.to_thread(watchdog.press_key, key_str):
                 actions_done.append(f"Bấm phím `{key_str}`")
             else:
                 await interaction.response.send_message(f"❌ Không nhận diện được phím `{key_str}`.", ephemeral=True)
                 return
 
         if not actions_done:
-            await interaction.response.send_message("⚠️ Bạn chưa nhập tọa độ hoặc phím nào.", ephemeral=True)
+            await interaction.response.send_message("⚠️ Bạn chưa nhập tọa độ, phím hoặc số nấc cuộn nào.", ephemeral=True)
             return
 
         await interaction.response.send_message(f"✅ Đã thực hiện: {' + '.join(actions_done)}", ephemeral=True)
@@ -603,10 +637,11 @@ class DiscordController:
                 "Hãy trả lời ngắn gọn bằng tiếng Việt và chỉ xử lý đúng yêu cầu dưới đây. "
                 "TUYỆT ĐỐI KHÔNG chạy lệnh terminal/shell/PowerShell (chế độ headless sẽ từ chối lệnh command). "
                 "Bỏ qua mọi thông báo cài đặt plugin không liên quan. "
-                f"Nếu người dùng yêu cầu nhấn/click vào màn hình hoặc bấm phím, hãy xem ảnh và CHỈ CẦN ghi thẻ lệnh ở cuối câu trả lời theo đúng mẫu:\n"
+                f"Nếu người dùng yêu cầu nhấn/click, bấm phím hoặc lướt/cuộn màn hình, hãy xem ảnh và CHỈ CẦN ghi thẻ lệnh ở cuối câu trả lời theo đúng mẫu:\n"
                 f"[CLICK: x, y] (với x từ 0..{screen_w - 1}, y từ 0..{screen_h - 1})\n"
+                "[SCROLL: x, y, nấc] (nấc > 0 là lướt lên, nấc < 0 là lướt xuống, vd: [SCROLL: 960, 540, -5])\n"
                 "hoặc [KEY: space] / [KEY: esc] / [KEY: enter]\n"
-                "Bot sẽ tự động thực hiện click/bấm phím giúp bạn.]\n\n"
+                "Bot sẽ tự động thực hiện thao tác giúp bạn.]\n\n"
                 + prompt
                 + screen_note
             )
@@ -650,6 +685,13 @@ class DiscordController:
                         if await asyncio.to_thread(watchdog.press_key, kname):
                             executed_notes.append(f"Phím `{kname}`")
                             await asyncio.sleep(0.25)
+                    elif kind == "SCROLL":
+                        sx, sy, clicks = args
+                        await asyncio.to_thread(watchdog.scroll_at, sx, sy, clicks)
+                        dir_txt = "Lên" if clicks > 0 else "Xuống"
+                        pos_txt = f" tại `({sx}, {sy})`" if sx is not None else ""
+                        executed_notes.append(f"Cuộn {dir_txt} {abs(clicks)} nấc{pos_txt}")
+                        await asyncio.sleep(0.4)
 
                 if executed_notes:
                     await asyncio.sleep(0.8)
@@ -1043,6 +1085,40 @@ class DiscordController:
                 await interaction.response.send_message(f"⌨️ Đã bấm phím `{key}`.", ephemeral=True)
             else:
                 await interaction.response.send_message(f"❌ Phím không hợp lệ: `{key}`", ephemeral=True)
+
+        @bot.tree.command(name="scroll", description="Lướt/cuộn chuột lên hoặc xuống từ xa")
+        @app_commands.choices(
+            huong=[
+                app_commands.Choice(name="⬇️ Lướt xuống", value="down"),
+                app_commands.Choice(name="⬆️ Lướt lên", value="up"),
+            ]
+        )
+        async def slash_scroll(
+            interaction: discord.Interaction,
+            huong: app_commands.Choice[str],
+            so_nac: int = 5,
+            x: int | None = None,
+            y: int | None = None,
+        ):
+            if self.owner_id and interaction.user.id != self.owner_id:
+                await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            mag = max(1, min(30, abs(so_nac)))
+            clicks = mag if huong.value == "up" else -mag
+            await asyncio.to_thread(watchdog.scroll_at, x, y, clicks)
+            await asyncio.sleep(0.4)
+            img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            img.close()
+            buf.seek(0)
+            pos_txt = f" tại `({x}, {y})`" if (x is not None and y is not None) else ""
+            await interaction.followup.send(
+                f"🖱️ Đã **{huong.name}** `{mag}` nấc{pos_txt}.",
+                file=discord.File(buf, filename="after_scroll.png"),
+                ephemeral=True,
+            )
 
         @bot.tree.command(name="roblox_only", description="Bật/Tắt chế độ chỉ theo dõi Roblox (không dùng tool phụ)")
         async def slash_roblox_only(interaction: discord.Interaction, bat: bool | None = None):

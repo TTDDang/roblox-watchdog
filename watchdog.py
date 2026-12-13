@@ -27,6 +27,8 @@ SW_RESTORE = 9
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_WHEEL = 0x0800
+WHEEL_DELTA = 120
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
@@ -337,6 +339,23 @@ def click_at(x: int, y: int) -> None:
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(0.12)
     user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+
+
+def scroll_at(x: int | None = None, y: int | None = None, clicks: int = -5) -> None:
+    """Move cursor (optional) and scroll mouse wheel. Positive = up, negative = down."""
+    if x is not None and y is not None:
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.05)
+        user32.mouse_event(MOUSEEVENTF_MOVE, 2, 0, 0, 0)
+        time.sleep(0.05)
+        user32.mouse_event(MOUSEEVENTF_MOVE, -2, 0, 0, 0)
+        time.sleep(0.1)
+
+    step = 1 if clicks > 0 else -1
+    for _ in range(abs(int(clicks))):
+        dw_data = ctypes.c_uint32(step * WHEEL_DELTA).value
+        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, dw_data, 0)
+        time.sleep(0.04)
 
 
 def find_vn_popup_close_pos(img=None) -> tuple[int, int] | None:
