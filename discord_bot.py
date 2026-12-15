@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import ctypes
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -9,6 +11,8 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -88,6 +92,61 @@ def parse_agent_actions(output: str, max_w: int = 1920, max_h: int = 1080) -> li
             except ValueError:
                 continue
     return actions
+
+
+GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+GEMINI_FAST_MODEL = "gemini-3.8-flash"
+
+
+def extract_interaction_text(data: dict) -> str:
+    """Extract concatenated model text from a Gemini Interactions API JSON payload."""
+    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+        return data["output_text"].strip()
+    parts: list[str] = []
+    for step in data.get("steps") or []:
+        if step.get("type") == "model_output":
+            for block in step.get("content") or []:
+                if block.get("type") == "text" and block.get("text"):
+                    parts.append(str(block["text"]))
+    return "".join(parts).strip()
+
+
+def call_gemini_interactions(
+    api_key: str,
+    prompt_text: str,
+    png_bytes: bytes | None = None,
+    prev_id: str | None = None,
+    model: str = GEMINI_FAST_MODEL,
+) -> tuple[str, str | None]:
+    """Call Gemini Interactions REST API directly (fast text + inline PNG vision)."""
+    content_items: list[dict] = [{"type": "text", "text": prompt_text}]
+    if png_bytes:
+        content_items.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(png_bytes).decode("ascii"),
+                "mime_type": "image/png",
+            }
+        )
+
+    body: dict = {"model": model, "input": content_items}
+    if prev_id:
+        body["previous_interaction_id"] = prev_id
+
+    req = urllib.request.Request(
+        GEMINI_INTERACTIONS_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "x-goog-api-key": api_key.strip(),
+            "Content-Type": "application/json",
+            "Api-Revision": "2026-05-20",
+            "User-Agent": "RobloxWatchdog/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return extract_interaction_text(data), data.get("id")
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -287,6 +346,34 @@ class RemoteInputModal(discord.ui.Modal, title="🖱️ Click / Phím / Cuộn t
         await interaction.response.send_message(f"✅ Đã thực hiện: {' + '.join(actions_done)}", ephemeral=True)
 
 
+class FastChatModal(discord.ui.Modal, title="⚡ Chat nhanh (Gemini API ~2s)"):
+    prompt_input = discord.ui.TextInput(
+        label="Nhập câu hỏi hoặc lệnh nhìn màn hình",
+        placeholder="Ví dụ: Nhìn màn hình rồi bấm vào nút Play giúp mình",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=1000,
+    )
+    extra_opts = discord.ui.TextInput(
+        label="Tùy chọn: 'continue' / 'screen' (tùy chọn)",
+        placeholder="Để trống = phiên mới | 'continue' = nhớ ngữ cảnh | 'screen' = kèm ảnh",
+        required=False,
+        max_length=30,
+    )
+
+    def __init__(self, controller: "DiscordController"):
+        super().__init__()
+        self.controller = controller
+
+    async def on_submit(self, interaction: discord.Interaction):
+        opts = self.extra_opts.value.strip().lower()
+        continue_conv = "continue" in opts or "tiep" in opts
+        with_screen = "screen" in opts or "anh" in opts
+        await self.controller.handle_fast_chat(
+            interaction, self.prompt_input.value.strip(), continue_conv=continue_conv, with_screen=with_screen
+        )
+
+
 class AgentPromptModal(discord.ui.Modal, title="🤖 Chat với Antigravity (agy)"):
     prompt_input = discord.ui.TextInput(
         label="Nhập yêu cầu cho Antigravity xử lý",
@@ -347,6 +434,7 @@ class SystemActionSelect(discord.ui.Select):
     def __init__(self, controller: "DiscordController"):
         self.controller = controller
         options = [
+            discord.SelectOption(label="Chat nhanh (Gemini API ~2s)", value="fast_chat", emoji="⚡", description="Trả lời & nhìn màn hình bấm nút siêu nhanh (cần Gemini API Key)"),
             discord.SelectOption(label="Chat với Antigravity (agy CLI)", value="agent_chat", emoji="🤖", description="Nhờ Antigravity đọc log, sửa code, xử lý lỗi trực tiếp trên PC"),
             discord.SelectOption(label="Bật/Tắt Chế độ chỉ Roblox (Sạch)", value="toggle_roblox_only", emoji="🎮", description="Theo dõi Roblox không cần tool phụ (tự động cập nhật Panel)"),
             discord.SelectOption(label="Cài Anti-AFK (chống kick 20 phút)", value="set_anti_afk", emoji="🕹️", description="Nhấn Space định kỳ khi Roblox đang mở trên cùng"),
@@ -376,7 +464,9 @@ class SystemActionSelect(discord.ui.Select):
             return
 
         choice = self.values[0]
-        if choice == "agent_chat":
+        if choice == "fast_chat":
+            await interaction.response.send_modal(FastChatModal(self.controller))
+        elif choice == "agent_chat":
             await interaction.response.send_modal(AgentPromptModal(self.controller))
         elif choice == "toggle_roblox_only":
             await interaction.response.defer(thinking=False)
@@ -571,6 +661,7 @@ class DiscordController:
         self.panel_message_id: int | None = None
         self._ignored_delete_ids: set[int] = set()
         self._agent_busy = False
+        self._last_interaction_id: str | None = None
         self.running = False
 
     def _find_agy_exe(self) -> str | None:
@@ -582,12 +673,139 @@ class DiscordController:
             return str(default_path)
         return None
 
+    async def _capture_for_ai(self, prompt: str, with_screen: bool) -> tuple[int, int, bytes | None, Path | None]:
+        need_screen = with_screen or any(kw in prompt.lower() for kw in VISUAL_KEYWORDS)
+        if not need_screen:
+            return 1920, 1080, None, None
+        watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
+        snap_path = watchdog.CAPTURES_DIR / "discord_agent_screen.png"
+        watchdog.set_keep_awake(True)
+        watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+        await asyncio.sleep(0.15)
+        img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+        w, h = img.size
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        img.save(str(snap_path), format="PNG")
+        img.close()
+        return w, h, buf.getvalue(), snap_path
+
+    async def _execute_and_reply(
+        self,
+        interaction: discord.Interaction,
+        prefix: str,
+        prompt: str,
+        output: str,
+        screen_w: int,
+        screen_h: int,
+    ) -> None:
+        actions = parse_agent_actions(output, screen_w, screen_h)
+        executed_notes: list[str] = []
+        follow_file = None
+        if actions:
+            for kind, args in actions:
+                if kind == "CLICK":
+                    ax, ay = args
+                    await asyncio.to_thread(watchdog.click_at, ax, ay)
+                    executed_notes.append(f"Click `({ax}, {ay})`")
+                    await asyncio.sleep(0.4)
+                elif kind == "KEY":
+                    kname = args[0]
+                    if await asyncio.to_thread(watchdog.press_key, kname):
+                        executed_notes.append(f"Phím `{kname}`")
+                        await asyncio.sleep(0.25)
+                elif kind == "SCROLL":
+                    sx, sy, clicks = args
+                    await asyncio.to_thread(watchdog.scroll_at, sx, sy, clicks)
+                    dir_txt = "Lên" if clicks > 0 else "Xuống"
+                    pos_txt = f" tại `({sx}, {sy})`" if sx is not None else ""
+                    executed_notes.append(f"Cuộn {dir_txt} {abs(clicks)} nấc{pos_txt}")
+                    await asyncio.sleep(0.4)
+
+            if executed_notes:
+                await asyncio.sleep(0.8)
+                after_img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+                buf_after = io.BytesIO()
+                after_img.save(buf_after, format="PNG")
+                after_img.close()
+                buf_after.seek(0)
+                follow_file = discord.File(buf_after, filename=f"after_action_{int(time.time())}.png")
+
+        header = f"{prefix} *(yêu cầu: `{prompt[:60]}`)*:\n"
+        action_banner = f"\n⚡ **Bot đã thực hiện:** {' → '.join(executed_notes)}" if executed_notes else ""
+        full_reply = header + output + action_banner
+        if len(full_reply) <= 1950:
+            if follow_file:
+                await interaction.followup.send(full_reply, file=follow_file)
+            else:
+                await interaction.followup.send(full_reply)
+        else:
+            preview = (output[:1450] + "\n...\n*(Xem đầy đủ trong file đính kèm)*") + action_banner
+            buf = io.BytesIO(output.encode("utf-8"))
+            files = [discord.File(buf, filename="ai_reply.txt")]
+            if follow_file:
+                files.append(follow_file)
+            await interaction.followup.send(header + preview, files=files)
+
+    async def handle_fast_chat(
+        self,
+        interaction: discord.Interaction,
+        prompt: str,
+        continue_conv: bool = False,
+        with_screen: bool = False,
+    ) -> None:
+        if not self.owner_id or interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "⛔ Chỉ `User ID (Chủ PC)` mới được phép dùng lệnh này.", ephemeral=True
+            )
+            return
+
+        api_key = str(watchdog.load_config().get("gemini_api_key") or "").strip()
+        if not api_key:
+            await interaction.response.send_message(
+                "⚠️ Chưa có **Gemini API Key** trong tab **🤖 Discord** (tạo miễn phí tại aistudio.google.com/apikey rồi dán vào để dùng `/chat` tốc độ ~2 giây, hoặc dùng `/agent` cho `agy` CLI).",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        logger = logging.getLogger("watchdog")
+        try:
+            screen_w, screen_h, png_bytes, _ = await self._capture_for_ai(prompt, with_screen)
+            sys_note = (
+                "Trả lời ngắn gọn bằng tiếng Việt. "
+                f"Nếu có ảnh màn hình PC ({screen_w}x{screen_h} px) và người dùng yêu cầu click, bấm phím hoặc lướt, "
+                f"hãy ghi thẻ lệnh ở cuối câu trả lời:\n"
+                f"[CLICK: x, y] (x: 0..{screen_w - 1}, y: 0..{screen_h - 1})\n"
+                "[SCROLL: x, y, nấc] (>0 lướt lên, <0 lướt xuống) hoặc [KEY: space/esc/enter]\n\n"
+            )
+            prev_id = self._last_interaction_id if continue_conv else None
+            t0 = time.time()
+            reply, new_id = await asyncio.to_thread(
+                call_gemini_interactions, api_key, sys_note + prompt, png_bytes, prev_id
+            )
+            if new_id:
+                self._last_interaction_id = new_id
+            elapsed = time.time() - t0
+            output = reply or "(Gemini không trả về nội dung)"
+            await self._execute_and_reply(
+                interaction, f"⚡ **Gemini Flash ({elapsed:.1f}s)**", prompt, output, screen_w, screen_h
+            )
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            logger.error(f"Lỗi Gemini API HTTP {exc.code}: {err_body}")
+            await interaction.followup.send(f"❌ Lỗi Gemini API (`HTTP {exc.code}`): `{err_body}`")
+        except Exception as exc:
+            logger.error(f"Lỗi gọi Gemini API: {exc}")
+            await interaction.followup.send(f"❌ Lỗi gọi Gemini API: `{exc}`")
+
     async def handle_agent_prompt(
         self,
         interaction: discord.Interaction,
         prompt: str,
         continue_conv: bool = False,
         with_screen: bool = False,
+        deep_think: bool = False,
     ) -> None:
         if not self.owner_id or interaction.user.id != self.owner_id:
             await interaction.response.send_message(
@@ -614,19 +832,9 @@ class DiscordController:
         self._agent_busy = True
         logger = logging.getLogger("watchdog")
         try:
-            need_screen = with_screen or any(kw in prompt.lower() for kw in VISUAL_KEYWORDS)
-            screen_w, screen_h = 1920, 1080
+            screen_w, screen_h, _png_bytes, snap_path = await self._capture_for_ai(prompt, with_screen)
             screen_note = ""
-            if need_screen:
-                watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
-                snap_path = watchdog.CAPTURES_DIR / "discord_agent_screen.png"
-                watchdog.set_keep_awake(True)
-                watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
-                await asyncio.sleep(0.15)
-                img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
-                screen_w, screen_h = img.size
-                img.save(str(snap_path), format="PNG")
-                img.close()
+            if snap_path:
                 screen_note = (
                     f"\n\n[Ảnh chụp màn hình PC hiện tại ({screen_w}x{screen_h} px) đã lưu tại: {snap_path}. "
                     f"Hãy dùng công cụ đọc file để xem ảnh này.]"
@@ -646,11 +854,26 @@ class DiscordController:
                 + screen_note
             )
 
-            cmd = [agy_exe, "-p", full_prompt, "--mode", "accept-edits", "--effort", "low", "--print-timeout", "180s"]
+            model_flag = "gemini-4-neon-medium" if deep_think else "gemini-4-neon-low"
+            effort_flag = "low" if deep_think else "none"
+            cmd = [
+                agy_exe,
+                "-p",
+                full_prompt,
+                "--mode",
+                "accept-edits",
+                "--model",
+                model_flag,
+                "--effort",
+                effort_flag,
+                "--disable-slash-commands",
+                "--print-timeout",
+                "180s",
+            ]
             if continue_conv:
                 cmd.append("-c")
 
-            logger.info(f"🤖 Đang gửi yêu cầu tới Antigravity CLI: {prompt[:80]}")
+            logger.info(f"🤖 Đang gửi yêu cầu tới Antigravity CLI ({model_flag}/{effort_flag}): {prompt[:80]}")
 
             def _run_agy():
                 return subprocess.run(
@@ -664,61 +887,16 @@ class DiscordController:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
 
+            t0 = time.time()
             res = await asyncio.to_thread(_run_agy)
+            elapsed = time.time() - t0
             output = (res.stdout or "").strip()
             if not output:
                 output = (res.stderr or "").strip() or "(Antigravity không trả về nội dung văn bản)"
 
-            # Execute any [CLICK: x, y] / [KEY: ...] directives returned by the agent
-            actions = parse_agent_actions(output, screen_w, screen_h)
-            executed_notes: list[str] = []
-            follow_file = None
-            if actions:
-                for kind, args in actions:
-                    if kind == "CLICK":
-                        ax, ay = args
-                        await asyncio.to_thread(watchdog.click_at, ax, ay)
-                        executed_notes.append(f"Click `({ax}, {ay})`")
-                        await asyncio.sleep(0.4)
-                    elif kind == "KEY":
-                        kname = args[0]
-                        if await asyncio.to_thread(watchdog.press_key, kname):
-                            executed_notes.append(f"Phím `{kname}`")
-                            await asyncio.sleep(0.25)
-                    elif kind == "SCROLL":
-                        sx, sy, clicks = args
-                        await asyncio.to_thread(watchdog.scroll_at, sx, sy, clicks)
-                        dir_txt = "Lên" if clicks > 0 else "Xuống"
-                        pos_txt = f" tại `({sx}, {sy})`" if sx is not None else ""
-                        executed_notes.append(f"Cuộn {dir_txt} {abs(clicks)} nấc{pos_txt}")
-                        await asyncio.sleep(0.4)
-
-                if executed_notes:
-                    await asyncio.sleep(0.8)
-                    after_img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
-                    buf_after = io.BytesIO()
-                    after_img.save(buf_after, format="PNG")
-                    after_img.close()
-                    buf_after.seek(0)
-                    follow_file = discord.File(buf_after, filename=f"after_action_{int(time.time())}.png")
-
-            header = f"🤖 **Antigravity trả lời** *(yêu cầu: `{prompt[:60]}`)*:\n"
-            action_banner = (
-                f"\n⚡ **Bot đã thực hiện:** {' → '.join(executed_notes)}" if executed_notes else ""
+            await self._execute_and_reply(
+                interaction, f"🤖 **Antigravity ({elapsed:.1f}s)**", prompt, output, screen_w, screen_h
             )
-            full_reply = header + output + action_banner
-            if len(full_reply) <= 1950:
-                if follow_file:
-                    await interaction.followup.send(full_reply, file=follow_file)
-                else:
-                    await interaction.followup.send(full_reply)
-            else:
-                preview = (output[:1450] + "\n...\n*(Xem đầy đủ trong file đính kèm)*") + action_banner
-                buf = io.BytesIO(output.encode("utf-8"))
-                files = [discord.File(buf, filename="antigravity_reply.txt")]
-                if follow_file:
-                    files.append(follow_file)
-                await interaction.followup.send(header + preview, files=files)
         except subprocess.TimeoutExpired:
             await interaction.followup.send("⏱️ Antigravity xử lý quá 3 phút nên đã dừng chờ.")
         except Exception as exc:
@@ -1057,15 +1235,27 @@ class DiscordController:
                 return
             await self.handle_remote_roblox_update(interaction)
 
-        @bot.tree.command(name="agent", description="Chat trực tiếp với Antigravity (agy CLI) để sửa code/xử lý lỗi")
-        async def slash_agent(
+        @bot.tree.command(name="chat", description="Chat siêu nhanh (~2s) qua Gemini API (nhìn màn hình, bấm nút, lướt)")
+        async def slash_chat(
             interaction: discord.Interaction,
             prompt: str,
             tiep_tuc: bool = False,
             kem_anh: bool = False,
         ):
-            await self.handle_agent_prompt(
+            await self.handle_fast_chat(
                 interaction, prompt, continue_conv=tiep_tuc, with_screen=kem_anh
+            )
+
+        @bot.tree.command(name="agent", description="Chat với Antigravity CLI (agy) để đọc log / sửa code")
+        async def slash_agent(
+            interaction: discord.Interaction,
+            prompt: str,
+            tiep_tuc: bool = False,
+            kem_anh: bool = False,
+            suy_nghi_sau: bool = False,
+        ):
+            await self.handle_agent_prompt(
+                interaction, prompt, continue_conv=tiep_tuc, with_screen=kem_anh, deep_think=suy_nghi_sau
             )
 
         @bot.tree.command(name="click", description="Click chuột từ xa tại tọa độ (x, y)")

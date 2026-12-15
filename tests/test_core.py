@@ -126,6 +126,16 @@ class TestAgentActions(unittest.TestCase):
             ],
         )
 
+    def test_extract_interaction_text(self):
+        payload = {
+            "id": "v1_abc",
+            "steps": [
+                {"type": "thought", "summary": [{"type": "text", "text": "thinking"}]},
+                {"type": "model_output", "content": [{"type": "text", "text": "Hello "}, {"type": "text", "text": "[CLICK: 100, 200]"}]},
+            ],
+        }
+        self.assertEqual(discord_bot.extract_interaction_text(payload), "Hello [CLICK: 100, 200]")
+
 
 if __name__ == "__main__":
     unittest.main()

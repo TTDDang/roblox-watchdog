@@ -45,6 +45,7 @@
   "start_minimized": false,
   "discord_webhook_url": "",
   "discord_bot_token": "",
+  "gemini_api_key": "",
   "discord_channel_id": "",
   "discord_owner_id": "",
   "discord_panel_message_id": ""

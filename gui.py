@@ -655,9 +655,11 @@ class WatchdogGUI:
 
         self.webhook_var = tk.StringVar()
         self.bot_token_var = tk.StringVar()
+        self.gemini_key_var = tk.StringVar()
         self.channel_id_var = tk.StringVar()
         self.owner_id_var = tk.StringVar()
         self._token_visible = False
+        self._gemini_key_visible = False
 
         ctk.CTkLabel(card, text="Discord Webhook:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
             row=0, column=0, sticky="w", padx=(16, 8), pady=(14, 6)
@@ -680,8 +682,18 @@ class WatchdogGUI:
             fg_color=INPUT_BG, hover_color=BORDER, command=self._toggle_token_visibility,
         ).grid(row=1, column=2, padx=(6, 16), pady=6)
 
+        ctk.CTkLabel(card, text="Gemini API Key:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=2, column=0, sticky="w", padx=(16, 8), pady=6
+        )
+        self.gemini_entry = ctk.CTkEntry(card, textvariable=self.gemini_key_var, show="*", fg_color=INPUT_BG, border_color=BORDER)
+        self.gemini_entry.grid(row=2, column=1, sticky="ew", padx=6, pady=6)
+        ctk.CTkButton(
+            card, text="👁", width=76, height=30, corner_radius=8,
+            fg_color=INPUT_BG, hover_color=BORDER, command=self._toggle_gemini_visibility,
+        ).grid(row=2, column=2, padx=(6, 16), pady=6)
+
         id_row = ctk.CTkFrame(card, fg_color="transparent")
-        id_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
+        id_row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
         for lbl, var in (("Channel ID:", self.channel_id_var), ("User ID (Chủ PC):", self.owner_id_var)):
             ctk.CTkLabel(id_row, text=lbl, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
             ctk.CTkEntry(id_row, textvariable=var, width=200, fg_color=INPUT_BG, border_color=BORDER).pack(
@@ -711,9 +723,9 @@ class WatchdogGUI:
         guide_card.pack(fill="x")
         guide = (
             "Tính năng điều khiển từ xa trên Discord:\n"
-            "• Không gửi trùng Panel: Bot tự tìm Panel cũ để cập nhật tại chỗ; nếu bạn lỡ xóa thì tự gửi lại.\n"
-            "• Lệnh Slash: /panel (gọi bảng) • /click x y (click chuột từ xa) • /key <phím> (bấm space, esc, enter...)\n"
-            "• Menu thả xuống: 🖱️ Click/Phím từ xa • ⏰ Custom Shutdown • 🔒 Khóa PC • 🔌 Tắt PC • 🔁 Restart • 🧹 Dọn Captures."
+            "• /chat <yêu cầu>: Trả lời & nhìn ảnh bấm nút siêu nhanh (~2s) qua Gemini API (dán Gemini API Key ở trên).\n"
+            "• /agent <yêu cầu>: Chạy Antigravity CLI (gemini-4-neon-low, không nghĩ sâu) để đọc log / sửa code trên PC.\n"
+            "• Lệnh nhanh: /panel • /click x y • /scroll len/xuong • /key <phím> • /roblox_only • /anti_afk."
         )
         ctk.CTkLabel(
             guide_card, text=guide, justify="left", anchor="w", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
@@ -744,6 +756,10 @@ class WatchdogGUI:
     def _toggle_token_visibility(self) -> None:
         self._token_visible = not self._token_visible
         self.token_entry.configure(show="" if self._token_visible else "*")
+
+    def _toggle_gemini_visibility(self) -> None:
+        self._gemini_key_visible = not self._gemini_key_visible
+        self.gemini_entry.configure(show="" if self._gemini_key_visible else "*")
 
     def _copy_logs(self) -> None:
         content = self.log_box.get("1.0", "end-1c")
@@ -816,6 +832,7 @@ class WatchdogGUI:
         self.win_startup_var.set(self._is_win_startup_enabled())
         self.webhook_var.set(cfg.get("discord_webhook_url", ""))
         self.bot_token_var.set(cfg.get("discord_bot_token", ""))
+        self.gemini_key_var.set(cfg.get("gemini_api_key", ""))
         self.channel_id_var.set(str(cfg.get("discord_channel_id", "")))
         self.owner_id_var.set(str(cfg.get("discord_owner_id", "")))
         self._refresh_profile_list(cfg)
@@ -1009,6 +1026,7 @@ class WatchdogGUI:
             self._set_win_startup(self.win_startup_var.get())
             cfg["discord_webhook_url"] = self.webhook_var.get().strip()
             cfg["discord_bot_token"] = self.bot_token_var.get().strip()
+            cfg["gemini_api_key"] = self.gemini_key_var.get().strip()
             cfg["discord_channel_id"] = self.channel_id_var.get().strip()
             cfg["discord_owner_id"] = self.owner_id_var.get().strip()
 
