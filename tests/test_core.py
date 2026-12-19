@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import app_updater
 import discord_bot
 import gui
 import i18n
@@ -157,6 +158,26 @@ class TestCrossPlatform(unittest.TestCase):
         sample_name, sample_pids = next(iter(procs.items()))
         self.assertIsInstance(sample_name, str)
         self.assertIsInstance(sample_pids, list)
+
+
+class TestAppUpdater(unittest.TestCase):
+    def test_parse_and_bump_semver(self):
+        self.assertGreater(app_updater.parse_semver("1.2.1"), app_updater.parse_semver("1.2.0"))
+        self.assertGreater(app_updater.parse_semver("v2.0.0"), app_updater.parse_semver("1.9.9"))
+        self.assertEqual(app_updater.parse_semver("1.2"), (1, 2, 0))
+        self.assertEqual(app_updater.bump_patch_version("1.2.0"), "1.2.1")
+
+    def test_protected_relpaths(self):
+        self.assertTrue(app_updater._is_protected_relpath(("config.json",), "config.json"))
+        self.assertTrue(app_updater._is_protected_relpath((".venv", "Scripts", "python.exe"), "python.exe"))
+        self.assertTrue(app_updater._is_protected_relpath(("captures", "a.png"), "a.png"))
+        self.assertTrue(app_updater._is_protected_relpath(("watchdog.log",), "watchdog.log"))
+        self.assertFalse(app_updater._is_protected_relpath(("gui.py",), "gui.py"))
+        self.assertFalse(app_updater._is_protected_relpath(("version.json",), "version.json"))
+
+    def test_local_version_readable(self):
+        info = app_updater.get_local_version_info()
+        self.assertRegex(info["version"], r"^\d+\.\d+\.\d+$")
 
 
 if __name__ == "__main__":

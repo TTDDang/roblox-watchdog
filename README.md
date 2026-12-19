@@ -42,6 +42,8 @@ roblox-watchdog/
 ├── gui.py               # CustomTkinter dark sidebar GUI, coordinate picker, timer & System Tray
 ├── discord_bot.py       # Discord Bot persistent UI views, modals, slash commands & grid overlay
 ├── roblox_updater.py    # Official CDN manifest downloader with MD5 verification & safe cleanup
+├── app_updater.py       # In-app auto-updater & GitHub release publisher (preserves config.json)
+├── version.json         # Current application version metadata checked by clients
 ├── i18n.py              # Multi-language dictionary (vi, en, zh, es, pt)
 ├── start_watchdog.bat   # Windows launcher (auto-detects Python, installs deps, surfaces errors)
 ├── start_watchdog.sh    # macOS & Linux launcher (.venv bootstrap + launches gui.py)

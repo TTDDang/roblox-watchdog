@@ -14,6 +14,7 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw
 import pystray
 
+import app_updater
 import discord_bot
 import i18n
 import roblox_updater
@@ -75,6 +76,10 @@ class WatchdogGUI:
         self.tray_icon = None
 
         self.lang = i18n.get_active_lang()
+        self.local_app_version = app_updater.get_local_version_info()["version"]
+        self._notified_remote_ver = ""
+        self._update_busy = False
+        self.root.title(f"Roblox Watchdog v{self.local_app_version} • Pro Control")
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         self.pages: dict[str, ctk.CTkFrame] = {}
 
@@ -89,6 +94,8 @@ class WatchdogGUI:
         self._poll_logs()
         self._tick_ui()
         self._maybe_autostart_bot()
+        self.root.after(2500, lambda: self._check_app_update(silent=True))
+        self._schedule_periodic_update_check()
         if self.auto_start_var.get():
             self.root.after(600, self._toggle_watchdog)
         if "--minimized" in sys.argv or self.start_minimized_var.get():
@@ -105,13 +112,55 @@ class WatchdogGUI:
         self.sidebar.grid_propagate(False)
 
         brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=18, pady=(20, 12))
+        brand.pack(fill="x", padx=18, pady=(18, 10))
+        brand_top = ctk.CTkFrame(brand, fg_color="transparent")
+        brand_top.pack(fill="x")
         ctk.CTkLabel(
-            brand, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 20, "bold"), text_color=FG
-        ).pack(anchor="w")
+            brand_top, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 19, "bold"), text_color=FG
+        ).pack(side="left")
+        self.app_ver_badge = ctk.CTkLabel(
+            brand_top,
+            text=f"v{self.local_app_version}",
+            font=ctk.CTkFont("Segoe UI", 10, "bold"),
+            fg_color=INPUT_BG,
+            text_color=ACCENT,
+            corner_radius=6,
+            padx=7,
+            pady=2,
+        )
+        self.app_ver_badge.pack(side="right", pady=(2, 0))
         ctk.CTkLabel(
             brand, text=i18n.t("app_subtitle", self.lang), font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED
         ).pack(anchor="w")
+
+        upd_bar = ctk.CTkFrame(brand, fg_color="transparent")
+        upd_bar.pack(fill="x", pady=(8, 0))
+        self.check_upd_btn = ctk.CTkButton(
+            upd_bar,
+            text=i18n.t("btn_check_update", self.lang),
+            height=26,
+            corner_radius=7,
+            font=ctk.CTkFont("Segoe UI", 11),
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            text_color=FG,
+            command=lambda: self._check_app_update(silent=False),
+        )
+        self.check_upd_btn.pack(side="left", fill="x", expand=True)
+        if app_updater.is_publisher_repo():
+            self.publish_upd_btn = ctk.CTkButton(
+                upd_bar,
+                text=i18n.t("btn_publish_update", self.lang),
+                width=78,
+                height=26,
+                corner_radius=7,
+                font=ctk.CTkFont("Segoe UI", 11, "bold"),
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                text_color="#ffffff",
+                command=self._open_publish_dialog,
+            )
+            self.publish_upd_btn.pack(side="left", padx=(6, 0))
 
         # Status Pills
         pills = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -245,7 +294,45 @@ class WatchdogGUI:
         self.main_area = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
         self.main_area.grid(row=0, column=1, sticky="nsew", padx=18, pady=16)
         self.main_area.grid_columnconfigure(0, weight=1)
-        self.main_area.grid_rowconfigure(0, weight=1)
+        self.main_area.grid_rowconfigure(0, weight=0)
+        self.main_area.grid_rowconfigure(1, weight=1)
+
+        # App Update Notification Banner (shown only when remote version is newer)
+        self.update_banner = ctk.CTkFrame(
+            self.main_area, fg_color="#172554", border_color=ACCENT, border_width=1, corner_radius=12
+        )
+        self.update_banner_lbl = ctk.CTkLabel(
+            self.update_banner,
+            text="",
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            text_color="#e0e7ff",
+            anchor="w",
+            justify="left",
+        )
+        self.update_banner_lbl.pack(side="left", fill="x", expand=True, padx=(14, 10), pady=8)
+        ctk.CTkButton(
+            self.update_banner,
+            text="✕",
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color="#1e3a8a",
+            text_color="#93c5fd",
+            command=self.update_banner.grid_forget,
+        ).pack(side="right", padx=(4, 10), pady=6)
+        self.update_install_btn = ctk.CTkButton(
+            self.update_banner,
+            text=i18n.t("upd_btn_install", self.lang),
+            height=28,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            text_color="#052e16",
+            command=self._apply_app_update,
+        )
+        self.update_install_btn.pack(side="right", padx=(0, 4), pady=6)
 
         self._build_dashboard_page()
         self._build_timer_page()
@@ -255,7 +342,7 @@ class WatchdogGUI:
     def _select_page(self, key: str) -> None:
         for k, page in self.pages.items():
             if k == key:
-                page.grid(row=0, column=0, sticky="nsew")
+                page.grid(row=1, column=0, sticky="nsew")
                 self.nav_buttons[k].configure(fg_color=ACCENT, text_color="#ffffff", hover_color=ACCENT_HOVER)
             else:
                 page.grid_forget()
@@ -1465,6 +1552,197 @@ class WatchdogGUI:
             self.timer_progress.set(0)
 
         self.root.after(1000, self._tick_ui)
+
+    # ── APP SELF-UPDATE & PUBLISH ───────────────────────────────
+    def _schedule_periodic_update_check(self) -> None:
+        # Re-check GitHub every 30 minutes while running
+        self.root.after(30 * 60 * 1000, self._periodic_update_tick)
+
+    def _periodic_update_tick(self) -> None:
+        self._check_app_update(silent=True)
+        self._schedule_periodic_update_check()
+
+    def _check_app_update(self, silent: bool = True) -> None:
+        if self._update_busy:
+            return
+        if not silent:
+            self.check_upd_btn.configure(state="disabled")
+
+        def _worker():
+            try:
+                info = app_updater.check_for_update()
+                self.root.after(0, self._handle_update_check_result, info, silent, None)
+            except Exception as exc:
+                self.root.after(0, self._handle_update_check_result, None, silent, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_update_check_result(self, info: dict | None, silent: bool, err: str | None) -> None:
+        if not self._update_busy:
+            self.check_upd_btn.configure(state="normal")
+        if err or not info:
+            if not silent:
+                msg = i18n.t("upd_check_fail", self.lang, err=err or "Unknown")
+                logging.getLogger("watchdog").warning(msg)
+                messagebox.showwarning("Update Check", msg)
+            return
+
+        if info["has_update"]:
+            remote_ver = info["remote_version"]
+            local_ver = info["local_version"]
+            notes = f" — {info['notes']}" if info.get("notes") else ""
+            banner_txt = i18n.t("upd_banner_text", self.lang, remote=remote_ver, local=local_ver, notes=notes)
+            if len(banner_txt) > 130:
+                banner_txt = banner_txt[:127] + "..."
+            self.update_banner_lbl.configure(text=banner_txt)
+            self.update_banner.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+            self.app_ver_badge.configure(text=f"⬆️ v{remote_ver}", fg_color=GREEN_BG, text_color=GREEN)
+
+            if self._notified_remote_ver != remote_ver:
+                self._notified_remote_ver = remote_ver
+                logging.getLogger("watchdog").warning(
+                    f"🆕 Có bản cập nhật mới v{remote_ver} (hiện tại v{local_ver}){notes}"
+                )
+                wh = (watchdog.load_config().get("discord_webhook_url") or "").strip()
+                if wh:
+                    threading.Thread(
+                        target=watchdog.send_discord_webhook,
+                        args=(
+                            wh,
+                            f"🆕 **Roblox Watchdog v{remote_ver}** đã phát hành{notes}\n"
+                            "Mở Watchdog trên máy và bấm **Cập nhật & Khởi động lại** để nâng cấp.",
+                        ),
+                        daemon=True,
+                    ).start()
+        elif not silent:
+            msg = i18n.t("upd_up_to_date", self.lang, ver=info["local_version"])
+            logging.getLogger("watchdog").info(msg)
+            messagebox.showinfo("Roblox Watchdog", msg)
+
+    def _apply_app_update(self) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.update_install_btn.configure(state="disabled", text=i18n.t("upd_btn_installing", self.lang))
+        self.check_upd_btn.configure(state="disabled")
+        logger = logging.getLogger("watchdog")
+        logger.info("⬇️ Đang tải và cài đặt bản cập nhật mới...")
+
+        def _worker():
+            try:
+                ok, detail = app_updater.apply_update(logger)
+            except Exception as exc:
+                ok, detail = False, str(exc)
+            self.root.after(0, self._on_update_applied, ok, detail)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_applied(self, ok: bool, detail: str) -> None:
+        self._update_busy = False
+        self.check_upd_btn.configure(state="normal")
+        if ok:
+            self._restart_app()
+            return
+        self.update_install_btn.configure(state="normal", text=i18n.t("upd_btn_install", self.lang))
+        messagebox.showerror("Update Failed", f"Không thể cập nhật tự động:\n{detail}")
+
+    def _open_publish_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title(i18n.t("upd_pub_title", self.lang))
+        dlg.geometry("430x270")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text=i18n.t("upd_pub_title", self.lang), font=ctk.CTkFont("Segoe UI", 15, "bold"), text_color=FG
+        ).pack(anchor="w", padx=18, pady=(16, 10))
+
+        row_v = ctk.CTkFrame(dlg, fg_color="transparent")
+        row_v.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkLabel(row_v, text="Version mới:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED, width=100, anchor="w").pack(side="left")
+        ver_var = tk.StringVar(value=app_updater.bump_patch_version(self.local_app_version))
+        ctk.CTkEntry(row_v, textvariable=ver_var, height=32, fg_color=INPUT_BG, border_color=BORDER).pack(side="left", fill="x", expand=True)
+
+        row_n = ctk.CTkFrame(dlg, fg_color="transparent")
+        row_n.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkLabel(row_n, text="Ghi chú:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED, width=100, anchor="w").pack(side="left")
+        notes_var = tk.StringVar(value="")
+        notes_entry = ctk.CTkEntry(
+            row_n,
+            textvariable=notes_var,
+            placeholder_text="Ví dụ: Sửa lỗi auto rejoin, tối ưu tốc độ...",
+            height=32,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+        )
+        notes_entry.pack(side="left", fill="x", expand=True)
+        dlg.after(80, notes_entry.focus_set)
+
+        run_tests_var = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            dlg,
+            text="Chạy unit test kiểm tra trước khi Push",
+            variable=run_tests_var,
+            font=ctk.CTkFont("Segoe UI", 12),
+            text_color=FG,
+            progress_color=ACCENT,
+        ).pack(anchor="w", padx=18, pady=(4, 14))
+
+        status_lbl = ctk.CTkLabel(dlg, text="", font=ctk.CTkFont("Segoe UI", 11), text_color=AMBER)
+        status_lbl.pack(anchor="w", padx=18)
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=18, pady=(8, 16))
+
+        pub_btn = ctk.CTkButton(
+            btn_row,
+            text="🚀 Commit & Push lên GitHub",
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+        )
+
+        def _start_publish():
+            pub_btn.configure(state="disabled")
+            status_lbl.configure(text="⏳ Đang kiểm tra test & push lên GitHub...", text_color=AMBER)
+            ver = ver_var.get().strip()
+            notes = notes_var.get().strip()
+            do_tests = run_tests_var.get()
+
+            def _worker():
+                ok, msg = app_updater.publish_update(ver, notes, run_tests=do_tests, logger=logging.getLogger("watchdog"))
+                self.root.after(0, _done_publish, ok, msg, ver)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _done_publish(ok: bool, msg: str, ver: str):
+            pub_btn.configure(state="normal")
+            if ok:
+                self.local_app_version = app_updater.get_local_version_info()["version"]
+                self.app_ver_badge.configure(text=f"v{self.local_app_version}")
+                self.root.title(f"Roblox Watchdog v{self.local_app_version} • Pro Control")
+                dlg.destroy()
+                messagebox.showinfo("Phát hành thành công", msg)
+            else:
+                status_lbl.configure(text=f"❌ Lỗi: {msg[:90]}", text_color=RED)
+                messagebox.showerror("Phát hành thất bại", msg)
+
+        pub_btn.configure(command=_start_publish)
+        pub_btn.pack(side="right")
+        ctk.CTkButton(
+            btn_row,
+            text="Hủy",
+            width=80,
+            height=36,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            command=dlg.destroy,
+        ).pack(side="right", padx=(0, 8))
 
     def _poll_logs(self) -> None:
         while not self.log_queue.empty():
