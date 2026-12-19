@@ -56,11 +56,6 @@ class QueueLogHandler(logging.Handler):
 class WatchdogGUI:
     def __init__(self, root: ctk.CTk) -> None:
         self.root = root
-        self.root.title("Roblox Watchdog • Pro Control")
-        self.root.geometry("960x660")
-        self.root.minsize(860, 580)
-        self.root.configure(fg_color=BG)
-
         self.stop_event: threading.Event | None = None
         self.force_recover_event: threading.Event | None = None
         self.worker_thread: threading.Thread | None = None
@@ -79,7 +74,20 @@ class WatchdogGUI:
         self.local_app_version = app_updater.get_local_version_info()["version"]
         self._notified_remote_ver = ""
         self._update_busy = False
+        self._layout_state: tuple[int, int, int] | None = None
+        self._resize_after_id: str | None = None
+        self._kpi_cards: list[ctk.CTkFrame] = []
+        self._timing_cells: list[ctk.CTkFrame] = []
+        self._switch_widgets: list[ctk.CTkSwitch] = []
+
+        sw = max(800, self.root.winfo_screenwidth())
+        sh = max(600, self.root.winfo_screenheight())
+        init_w, init_h, pos_x, pos_y, min_w, min_h = self._calc_initial_geometry(sw, sh)
         self.root.title(f"Roblox Watchdog v{self.local_app_version} • Pro Control")
+        self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        self.root.minsize(min_w, min_h)
+        self.root.configure(fg_color=BG)
+
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         self.pages: dict[str, ctk.CTkFrame] = {}
 
@@ -89,6 +97,8 @@ class WatchdogGUI:
         self._build_ui()
         self._load_cfg_to_ui()
         self._select_page("dashboard")
+        self.root.bind("<Configure>", self._on_root_configure)
+        self.root.after(120, self._apply_responsive_layout)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._poll_logs()
@@ -106,17 +116,23 @@ class WatchdogGUI:
         self.root.grid_columnconfigure(1, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
 
-        # Left Sidebar
-        self.sidebar = ctk.CTkFrame(self.root, width=220, corner_radius=0, fg_color=SIDEBAR_BG)
+        # Left Sidebar (scrollable so bottom emergency button never clips on smaller displays)
+        self.sidebar = ctk.CTkScrollableFrame(
+            self.root,
+            width=216,
+            corner_radius=0,
+            fg_color=SIDEBAR_BG,
+            scrollbar_button_color=SIDEBAR_BG,
+            scrollbar_button_hover_color=BORDER,
+        )
         self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.grid_propagate(False)
 
         brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=18, pady=(18, 10))
+        brand.pack(fill="x", padx=14, pady=(12, 6))
         brand_top = ctk.CTkFrame(brand, fg_color="transparent")
         brand_top.pack(fill="x")
         ctk.CTkLabel(
-            brand_top, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 19, "bold"), text_color=FG
+            brand_top, text="🛡️ Watchdog", font=ctk.CTkFont("Segoe UI", 18, "bold"), text_color=FG
         ).pack(side="left")
         self.app_ver_badge = ctk.CTkLabel(
             brand_top,
@@ -125,8 +141,8 @@ class WatchdogGUI:
             fg_color=INPUT_BG,
             text_color=ACCENT,
             corner_radius=6,
-            padx=7,
-            pady=2,
+            padx=6,
+            pady=1,
         )
         self.app_ver_badge.pack(side="right", pady=(2, 0))
         ctk.CTkLabel(
@@ -134,11 +150,11 @@ class WatchdogGUI:
         ).pack(anchor="w")
 
         upd_bar = ctk.CTkFrame(brand, fg_color="transparent")
-        upd_bar.pack(fill="x", pady=(8, 0))
+        upd_bar.pack(fill="x", pady=(6, 0))
         self.check_upd_btn = ctk.CTkButton(
             upd_bar,
             text=i18n.t("btn_check_update", self.lang),
-            height=26,
+            height=25,
             corner_radius=7,
             font=ctk.CTkFont("Segoe UI", 11),
             fg_color=INPUT_BG,
@@ -151,8 +167,8 @@ class WatchdogGUI:
             self.publish_upd_btn = ctk.CTkButton(
                 upd_bar,
                 text=i18n.t("btn_publish_update", self.lang),
-                width=78,
-                height=26,
+                width=74,
+                height=25,
                 corner_radius=7,
                 font=ctk.CTkFont("Segoe UI", 11, "bold"),
                 fg_color=ACCENT,
@@ -164,21 +180,21 @@ class WatchdogGUI:
 
         # Status Pills
         pills = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        pills.pack(fill="x", padx=16, pady=(0, 14))
+        pills.pack(fill="x", padx=12, pady=(0, 8))
         self.status_lbl = ctk.CTkLabel(
             pills, text=i18n.t("status_stopped", self.lang), font=ctk.CTkFont("Segoe UI", 11, "bold"),
-            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=28
+            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=26
         )
-        self.status_lbl.pack(fill="x", pady=(0, 6))
+        self.status_lbl.pack(fill="x", pady=(0, 4))
         self.bot_badge = ctk.CTkLabel(
             pills, text=i18n.t("bot_offline", self.lang), font=ctk.CTkFont("Segoe UI", 11, "bold"),
-            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=26
+            fg_color=INPUT_BG, text_color=MUTED, corner_radius=8, height=24
         )
         self.bot_badge.pack(fill="x")
 
         # Navigation
         nav_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        nav_frame.pack(fill="x", padx=12, pady=(4, 10))
+        nav_frame.pack(fill="x", padx=10, pady=(2, 8))
         for key, text in (
             ("dashboard", i18n.t("nav_dashboard", self.lang)),
             ("timer", i18n.t("nav_timer", self.lang)),
@@ -189,30 +205,30 @@ class WatchdogGUI:
                 nav_frame,
                 text=text,
                 anchor="w",
-                height=38,
-                corner_radius=10,
-                font=ctk.CTkFont("Segoe UI", 13, "bold"),
+                height=33,
+                corner_radius=9,
+                font=ctk.CTkFont("Segoe UI", 12, "bold"),
                 fg_color="transparent",
                 hover_color=INPUT_BG,
                 text_color=MUTED,
                 command=lambda k=key: self._select_page(k),
             )
-            btn.pack(fill="x", pady=3)
+            btn.pack(fill="x", pady=2)
             self.nav_buttons[key] = btn
 
-        # Bottom Controls in Sidebar
+        # Action Controls in Sidebar
         bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom.pack(side="bottom", fill="x", padx=14, pady=14)
+        bottom.pack(fill="x", padx=12, pady=(4, 12))
 
         lang_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        lang_row.pack(fill="x", pady=(0, 8))
+        lang_row.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(lang_row, text="🌐", font=ctk.CTkFont("Segoe UI", 13)).pack(side="left", padx=(0, 6))
         self.lang_var = tk.StringVar(value=i18n.LANGUAGES.get(self.lang, "Tiếng Việt"))
         ctk.CTkComboBox(
             lang_row,
             variable=self.lang_var,
             values=list(i18n.LANGUAGES.values()),
-            height=28,
+            height=26,
             fg_color=INPUT_BG,
             border_color=BORDER,
             button_color=ACCENT,
@@ -228,62 +244,62 @@ class WatchdogGUI:
             font=ctk.CTkFont("Segoe UI", 11),
             text_color=MUTED,
             progress_color=ACCENT,
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 7))
 
         self.toggle_btn = ctk.CTkButton(
             bottom,
             text=i18n.t("btn_start", self.lang),
             command=self._toggle_watchdog,
-            height=40,
-            corner_radius=10,
+            height=35,
+            corner_radius=9,
             font=ctk.CTkFont("Segoe UI", 13, "bold"),
             fg_color=GREEN,
             hover_color=GREEN_HOVER,
             text_color="#052e16",
         )
-        self.toggle_btn.pack(fill="x", pady=(0, 8))
+        self.toggle_btn.pack(fill="x", pady=(0, 5))
 
         self.recover_btn = ctk.CTkButton(
             bottom,
             text=i18n.t("btn_recover", self.lang),
             command=self._trigger_recover,
-            height=34,
-            corner_radius=10,
+            height=30,
+            corner_radius=9,
             font=ctk.CTkFont("Segoe UI", 12),
             fg_color=INPUT_BG,
             hover_color=BORDER,
             state="disabled",
         )
-        self.recover_btn.pack(fill="x", pady=(0, 6))
+        self.recover_btn.pack(fill="x", pady=(0, 4))
 
         ctk.CTkButton(
             bottom,
             text=i18n.t("btn_hide_tray", self.lang),
             command=self._hide_to_tray,
-            height=34,
-            corner_radius=10,
+            height=30,
+            corner_radius=9,
             font=ctk.CTkFont("Segoe UI", 12),
             fg_color=INPUT_BG,
             hover_color=BORDER,
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 4))
 
         ctk.CTkButton(
             bottom,
             text=i18n.t("btn_restart_app", self.lang),
             command=self._restart_app,
-            height=34,
-            corner_radius=10,
+            height=30,
+            corner_radius=9,
             font=ctk.CTkFont("Segoe UI", 12),
             fg_color=INPUT_BG,
             hover_color=BORDER,
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 4))
 
         ctk.CTkButton(
             bottom,
             text=i18n.t("btn_emergency", self.lang),
             command=self._emergency_exit,
-            height=36,
-            corner_radius=10,
+            height=32,
+            corner_radius=9,
             font=ctk.CTkFont("Segoe UI", 12, "bold"),
             fg_color="#7f1d1d",
             hover_color="#991b1b",
@@ -355,16 +371,14 @@ class WatchdogGUI:
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(2, weight=1)
 
-        # 4 Rounded KPI Cards
-        kpi_row = ctk.CTkFrame(page, fg_color="transparent")
-        kpi_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        for i in range(4):
-            kpi_row.grid_columnconfigure(i, weight=1, uniform="kpi")
+        # 4 Rounded KPI Cards (responsive 4x1 or 2x2 grid)
+        self.kpi_row = ctk.CTkFrame(page, fg_color="transparent")
+        self.kpi_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
 
-        self.kpi_roblox_val = self._make_kpi_card(kpi_row, 0, i18n.t("kpi_roblox", self.lang), "—", "Ver: —")
-        self.kpi_tool_val = self._make_kpi_card(kpi_row, 1, i18n.t("kpi_tool", self.lang), "—", "Companion App")
-        self.kpi_uptime_val = self._make_kpi_card(kpi_row, 2, i18n.t("kpi_uptime", self.lang), "00:00:00", i18n.t("kpi_recoveries", self.lang, n=0))
-        self.kpi_sys_val = self._make_kpi_card(kpi_row, 3, i18n.t("kpi_sys", self.lang), "—", i18n.t("kpi_no_timer", self.lang))
+        self.kpi_roblox_val = self._make_kpi_card(self.kpi_row, 0, i18n.t("kpi_roblox", self.lang), "—", "Ver: —")
+        self.kpi_tool_val = self._make_kpi_card(self.kpi_row, 1, i18n.t("kpi_tool", self.lang), "—", "Companion App")
+        self.kpi_uptime_val = self._make_kpi_card(self.kpi_row, 2, i18n.t("kpi_uptime", self.lang), "00:00:00", i18n.t("kpi_recoveries", self.lang, n=0))
+        self.kpi_sys_val = self._make_kpi_card(self.kpi_row, 3, i18n.t("kpi_sys", self.lang), "—", i18n.t("kpi_no_timer", self.lang))
 
         # Log Header Bar
         bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -408,9 +422,8 @@ class WatchdogGUI:
     def _make_kpi_card(
         self, parent: ctk.CTkFrame, col: int, title: str, main_text: str, sub_text: str
     ) -> tuple[ctk.CTkLabel, ctk.CTkLabel]:
-        pad = (0, 10) if col < 3 else (0, 0)
         card = ctk.CTkFrame(parent, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
-        card.grid(row=0, column=col, sticky="ew", padx=pad)
+        self._kpi_cards.append(card)
         ctk.CTkLabel(card, text=title, font=ctk.CTkFont("Segoe UI", 10, "bold"), text_color=MUTED).pack(
             anchor="w", padx=14, pady=(10, 0)
         )
@@ -422,7 +435,7 @@ class WatchdogGUI:
 
     # ── PAGE 2: SHUTDOWN TIMER ───────────────────────────────────
     def _build_timer_page(self) -> None:
-        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        page = ctk.CTkScrollableFrame(self.main_area, fg_color="transparent")
         self.pages["timer"] = page
 
         ctk.CTkLabel(
@@ -594,10 +607,10 @@ class WatchdogGUI:
         u_row.pack(fill="x", padx=14, pady=(0, 8))
         self.ver_choice_var = tk.StringVar(value="...")
         self.ver_combo = ctk.CTkComboBox(
-            u_row, variable=self.ver_choice_var, values=[], width=340,
+            u_row, variable=self.ver_choice_var, values=[], width=200,
             fg_color=INPUT_BG, border_color=BORDER, button_color=ACCENT,
         )
-        self.ver_combo.pack(side="left", padx=(0, 8))
+        self.ver_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         ctk.CTkButton(
             u_row, text="🔄", width=36, height=30, corner_radius=8,
@@ -664,12 +677,12 @@ class WatchdogGUI:
                 command=lambda v=var, lbl=label: self._pick_coordinate(v, lbl),
             ).pack(side="left", padx=(0, 18))
 
-        # Timings Card
+        # Timings Card (responsive 3-col or 2-col grid)
         t_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
         t_card.pack(fill="x", pady=(0, 12))
-        t_grid = ctk.CTkFrame(t_card, fg_color="transparent")
-        t_grid.pack(fill="x", padx=14, pady=12)
-        for idx, (label, var) in enumerate((
+        self.t_grid = ctk.CTkFrame(t_card, fg_color="transparent")
+        self.t_grid.pack(fill="x", padx=14, pady=12)
+        for label, var in (
             ("Đợi mở Roblox (s):", self.roblox_startup_var),
             ("Đợi vào game (s):", self.wait_game_var),
             ("Đợi Attach tool (s):", self.wait_attach_var),
@@ -679,18 +692,17 @@ class WatchdogGUI:
             ("Báo cáo định kỳ (p):", self.report_mins_var),
             ("Kẹt khung hình (p):", self.freeze_mins_var),
             (i18n.t("lbl_anti_afk", self.lang), self.anti_afk_var),
-        )):
-            r, c = divmod(idx, 3)
-            cell = ctk.CTkFrame(t_grid, fg_color="transparent")
-            cell.grid(row=r, column=c, sticky="w", padx=(0, 20), pady=4)
+        ):
+            cell = ctk.CTkFrame(self.t_grid, fg_color="transparent")
             ctk.CTkLabel(cell, text=label, width=122, anchor="w", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED).pack(side="left")
             ctk.CTkEntry(cell, textvariable=var, width=54, fg_color=INPUT_BG, border_color=BORDER).pack(side="left")
+            self._timing_cells.append(cell)
 
-        # Switches Card
+        # Switches Card (responsive 2-col or 1-col grid)
         sw_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
         sw_card.pack(fill="x", pady=(0, 12))
-        sw_grid = ctk.CTkFrame(sw_card, fg_color="transparent")
-        sw_grid.pack(fill="x", padx=16, pady=12)
+        self.sw_grid = ctk.CTkFrame(sw_card, fg_color="transparent")
+        self.sw_grid.pack(fill="x", padx=16, pady=12)
 
         self.roblox_only_var = tk.BooleanVar()
         self.close_vn_var = tk.BooleanVar()
@@ -715,11 +727,12 @@ class WatchdogGUI:
             ("Khởi động ẩn xuống Khay hệ thống", self.start_minimized_var),
             ("Tự khởi động cùng Windows (không UAC)", self.win_startup_var),
         ]
-        for idx, (text, var) in enumerate(switches):
-            ctk.CTkSwitch(
-                sw_grid, text=text, variable=var, font=ctk.CTkFont("Segoe UI", 12),
+        for text, var in switches:
+            sw = ctk.CTkSwitch(
+                self.sw_grid, text=text, variable=var, font=ctk.CTkFont("Segoe UI", 12),
                 progress_color=ACCENT,
-            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 28), pady=5)
+            )
+            self._switch_widgets.append(sw)
 
         ctk.CTkButton(
             page, text=i18n.t("btn_save_all", self.lang), command=self._save_ui_to_cfg,
@@ -729,7 +742,7 @@ class WatchdogGUI:
 
     # ── PAGE 4: DISCORD REMOTE ───────────────────────────────────
     def _build_discord_page(self) -> None:
-        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        page = ctk.CTkScrollableFrame(self.main_area, fg_color="transparent")
         self.pages["discord"] = page
 
         ctk.CTkLabel(
@@ -781,11 +794,20 @@ class WatchdogGUI:
 
         id_row = ctk.CTkFrame(card, fg_color="transparent")
         id_row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
-        for lbl, var in (("Channel ID:", self.channel_id_var), ("User ID (Chủ PC):", self.owner_id_var)):
-            ctk.CTkLabel(id_row, text=lbl, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
-            ctk.CTkEntry(id_row, textvariable=var, width=200, fg_color=INPUT_BG, border_color=BORDER).pack(
-                side="left", padx=(8, 18)
-            )
+        id_row.grid_columnconfigure(1, weight=1)
+        id_row.grid_columnconfigure(3, weight=1)
+        ctk.CTkLabel(id_row, text="Channel ID:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=0, column=0, sticky="w"
+        )
+        ctk.CTkEntry(id_row, textvariable=self.channel_id_var, fg_color=INPUT_BG, border_color=BORDER).grid(
+            row=0, column=1, sticky="ew", padx=(8, 16)
+        )
+        ctk.CTkLabel(id_row, text="User ID (Chủ PC):", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=0, column=2, sticky="w"
+        )
+        ctk.CTkEntry(id_row, textvariable=self.owner_id_var, fg_color=INPUT_BG, border_color=BORDER).grid(
+            row=0, column=3, sticky="ew", padx=(8, 0)
+        )
 
         act = ctk.CTkFrame(page, fg_color="transparent")
         act.pack(fill="x", pady=(0, 14))
@@ -814,9 +836,90 @@ class WatchdogGUI:
             "• /agent <yêu cầu>: Chạy Antigravity CLI (gemini-4-neon-low, không nghĩ sâu) để đọc log / sửa code trên PC.\n"
             "• Lệnh nhanh: /panel • /click x y • /scroll len/xuong • /key <phím> • /roblox_only • /anti_afk."
         )
-        ctk.CTkLabel(
-            guide_card, text=guide, justify="left", anchor="w", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED
-        ).pack(fill="x", padx=16, pady=14)
+        self.guide_lbl = ctk.CTkLabel(
+            guide_card, text=guide, justify="left", anchor="w", wraplength=560,
+            font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED,
+        )
+        self.guide_lbl.pack(fill="x", padx=16, pady=14)
+
+    # ── RESPONSIVE LAYOUT ENGINE ─────────────────────────────────
+    @staticmethod
+    def _calc_initial_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int, int, int]:
+        """Compute centered initial (w, h, x, y, min_w, min_h) adapted to display resolution/DPI."""
+        sw = max(640, int(screen_w or 1280))
+        sh = max(480, int(screen_h or 720))
+        init_w = min(1020, max(760, int(sw * 0.72)))
+        init_h = min(690, max(540, int(sh * 0.78)))
+        init_w = min(init_w, max(640, sw - 40))
+        init_h = min(init_h, max(460, sh - 60))
+        pos_x = max(0, (sw - init_w) // 2)
+        pos_y = max(0, (sh - init_h) // 2)
+        min_w = min(660, max(520, sw - 60))
+        min_h = min(460, max(380, sh - 80))
+        return init_w, init_h, pos_x, pos_y, min_w, min_h
+
+    @staticmethod
+    def _responsive_columns(window_width: int) -> tuple[int, int, int]:
+        """Return (kpi_cols, timing_cols, switch_cols) for a given window width."""
+        if window_width >= 900:
+            return (4, 3, 2)
+        if window_width >= 760:
+            return (2, 2, 2)
+        return (2, 2, 1)
+
+    def _on_root_configure(self, event=None) -> None:
+        if event is not None and event.widget is not self.root:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.root.after(60, self._apply_responsive_layout)
+
+    def _apply_responsive_layout(self) -> None:
+        self._resize_after_id = None
+        try:
+            w = int(self.root.winfo_width())
+        except Exception:
+            return
+        if w < 200:
+            return
+
+        cols = self._responsive_columns(w)
+        if self._layout_state != cols:
+            self._layout_state = cols
+            kpi_cols, timing_cols, switch_cols = cols
+
+            # Adjust outer padding for compact vs wide windows
+            pad_x, pad_y = (10, 10) if w < 780 else (18, 16)
+            self.main_area.grid_configure(padx=pad_x, pady=pad_y)
+
+            # Re-grid KPI cards (4x1 on wide, 2x2 on narrow/medium)
+            for c in range(4):
+                self.kpi_row.grid_columnconfigure(c, weight=(1 if c < kpi_cols else 0), uniform=("kpi" if c < kpi_cols else ""))
+            for idx, card in enumerate(self._kpi_cards):
+                r, c = divmod(idx, kpi_cols)
+                px = (0, 8) if c < kpi_cols - 1 else (0, 0)
+                py = (0, 8) if (kpi_cols == 2 and r == 0) else (0, 0)
+                card.grid(row=r, column=c, sticky="ew", padx=px, pady=py)
+
+            # Re-grid Settings timing inputs (3 cols or 2 cols)
+            for idx, cell in enumerate(self._timing_cells):
+                r, c = divmod(idx, timing_cols)
+                cell.grid(row=r, column=c, sticky="w", padx=(0, 16), pady=4)
+
+            # Re-grid Settings switches (2 cols or 1 col)
+            for idx, sw in enumerate(self._switch_widgets):
+                r, c = divmod(idx, switch_cols)
+                sw.grid(row=r, column=c, sticky="w", padx=(0, 24), pady=5)
+
+        # Update dynamic label wrap lengths on every resize
+        try:
+            self.guide_lbl.configure(wraplength=max(260, w - 310))
+            self.update_banner_lbl.configure(wraplength=max(180, w - 500))
+        except Exception:
+            pass
 
     # ── HELPERS ──────────────────────────────────────────────────
     def _add_path_row(self, parent: ctk.CTkFrame, row: int, label: str, var: tk.StringVar) -> None:

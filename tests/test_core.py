@@ -180,5 +180,26 @@ class TestAppUpdater(unittest.TestCase):
         self.assertRegex(info["version"], r"^\d+\.\d+\.\d+$")
 
 
+class TestResponsiveLayout(unittest.TestCase):
+    def test_calc_initial_geometry_scales_with_screen(self):
+        # 1280x720 (e.g. 1080p at 150% DPI or small laptop) must fit comfortably inside screen
+        w, h, x, y, mw, mh = gui.WatchdogGUI._calc_initial_geometry(1280, 720)
+        self.assertLessEqual(w, 1240)
+        self.assertLessEqual(h, 660)
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        self.assertLess(mw, w)
+        self.assertLess(mh, h)
+
+        # 2560x1440 screen caps at comfortable desktop size
+        w2, h2, *_ = gui.WatchdogGUI._calc_initial_geometry(2560, 1440)
+        self.assertEqual((w2, h2), (1020, 690))
+
+    def test_responsive_columns_breakpoints(self):
+        self.assertEqual(gui.WatchdogGUI._responsive_columns(1020), (4, 3, 2))
+        self.assertEqual(gui.WatchdogGUI._responsive_columns(820), (2, 2, 2))
+        self.assertEqual(gui.WatchdogGUI._responsive_columns(680), (2, 2, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
