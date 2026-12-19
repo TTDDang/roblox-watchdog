@@ -624,11 +624,25 @@ class WatchdogGUI:
         )
         self.dl_ver_btn.pack(side="left")
 
+        opt_row = ctk.CTkFrame(upd_card, fg_color="transparent")
+        opt_row.pack(fill="x", padx=14, pady=(0, 6))
         self.clean_old_ver_var = tk.BooleanVar(value=True)
         ctk.CTkSwitch(
-            upd_card, text=i18n.t("dl_clean_old", self.lang),
+            opt_row, text=i18n.t("dl_clean_old", self.lang),
             variable=self.clean_old_ver_var, font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED, progress_color=ACCENT,
-        ).pack(anchor="w", padx=14, pady=(0, 6))
+        ).pack(side="left")
+        self.rm_rbx_btn = ctk.CTkButton(
+            opt_row,
+            text=i18n.t("dl_remove_btn", self.lang),
+            height=28,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 11, "bold"),
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            text_color="#fecaca",
+            command=self._open_remove_roblox_dialog,
+        )
+        self.rm_rbx_btn.pack(side="right")
 
         self.dl_status_lbl = ctk.CTkLabel(
             upd_card, text=i18n.t("dl_hint", self.lang),
@@ -1104,6 +1118,161 @@ class WatchdogGUI:
                 self.root.after(0, lambda: self.dl_ver_btn.configure(state="normal", text="⬇️ Tải & Cài bản này"))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_remove_roblox_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title(i18n.t("rm_rbx_title", self.lang))
+        dlg.geometry("540x380")
+        dlg.minsize(440, 300)
+        dlg.configure(fg_color=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text=i18n.t("rm_rbx_title", self.lang), font=ctk.CTkFont("Segoe UI", 15, "bold"), text_color=FG
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+
+        info_lbl = ctk.CTkLabel(
+            dlg, text=i18n.t("rm_rbx_scanning", self.lang), font=ctk.CTkFont("Segoe UI", 11), text_color=AMBER
+        )
+        info_lbl.pack(anchor="w", padx=18, pady=(0, 8))
+
+        list_frame = ctk.CTkScrollableFrame(dlg, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10)
+        list_frame.pack(fill="both", expand=True, padx=18, pady=(0, 10))
+
+        entries: list[tuple[Path, tk.BooleanVar]] = []
+
+        def _render_list(dirs: list[Path]) -> None:
+            for child in list_frame.winfo_children():
+                child.destroy()
+            entries.clear()
+            if not dirs:
+                info_lbl.configure(text=i18n.t("rm_rbx_none", self.lang), text_color=MUTED)
+                return
+            info_lbl.configure(
+                text=f"Tìm thấy {len(dirs)} thư mục Roblox trên máy (tắt Roblox trước khi xóa):",
+                text_color=MUTED,
+            )
+            for p in dirs:
+                ver_txt = ""
+                exe_cand = p / "RobloxPlayerBeta.exe"
+                if exe_cand.exists():
+                    v = watchdog.get_exe_file_version(str(exe_cand))
+                    if v:
+                        ver_txt = f"  (v{v})"
+                var = tk.BooleanVar(value=True)
+                ctk.CTkCheckBox(
+                    list_frame,
+                    text=f"{p}{ver_txt}",
+                    variable=var,
+                    font=ctk.CTkFont("Segoe UI", 11),
+                    text_color=FG,
+                    fg_color=RED,
+                    hover_color=RED_HOVER,
+                ).pack(anchor="w", padx=10, pady=5)
+                entries.append((p, var))
+
+        discovered: list[Path] = []
+
+        def _scan():
+            found = roblox_updater.find_installed_roblox_dirs(self.roblox_path_var.get().strip())
+            discovered.extend(found)
+            self.root.after(0, _render_list, list(discovered))
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+        def _add_custom_dir():
+            chosen = filedialog.askdirectory(parent=dlg, title="Chọn thư mục chứa phiên bản Roblox")
+            if not chosen:
+                return
+            p = Path(chosen).resolve()
+            if not roblox_updater._is_safe_roblox_dir(p):
+                messagebox.showwarning(
+                    "Thư mục không hợp lệ",
+                    f"'{p}' không chứa file Roblox hợp lệ hoặc là thư mục hệ thống/gốc không được phép xóa.",
+                    parent=dlg,
+                )
+                return
+            key = p.as_posix().lower() if watchdog.IS_WINDOWS else p.as_posix()
+            existing = {
+                (d.resolve().as_posix().lower() if watchdog.IS_WINDOWS else d.resolve().as_posix())
+                for d in discovered
+            }
+            if key not in existing:
+                discovered.append(p)
+                _render_list(list(discovered))
+
+        del_btn = ctk.CTkButton(
+            btn_row,
+            text=i18n.t("rm_rbx_confirm_btn", self.lang),
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            text_color="#ffffff",
+        )
+
+        def _do_delete():
+            selected = [p for p, var in entries if var.get()]
+            if not selected:
+                messagebox.showwarning("Chưa chọn", "Hãy tick chọn ít nhất một thư mục để xóa.", parent=dlg)
+                return
+            msg_list = "\n".join(f"• {p}" for p in selected[:8])
+            if len(selected) > 8:
+                msg_list += f"\n... (+{len(selected) - 8} thư mục)"
+            if not messagebox.askyesno(
+                "Xác nhận xóa Roblox",
+                f"Thao tác này sẽ đóng Roblox (nếu đang chạy) và xóa vĩnh viễn:\n\n{msg_list}",
+                parent=dlg,
+            ):
+                return
+
+            del_btn.configure(state="disabled")
+            info_lbl.configure(text="⏳ Đang tắt Roblox và xóa thư mục đã chọn...", text_color=AMBER)
+
+            def _worker():
+                count, errs = roblox_updater.remove_roblox_versions(selected, logging.getLogger("watchdog"))
+                self.root.after(0, _done_delete, count, errs)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _done_delete(count: int, errs: list[str]):
+            del_btn.configure(state="normal")
+            self._refresh_roblox_versions()
+            summary = i18n.t("rm_rbx_done", self.lang, n=count)
+            if errs:
+                summary += "\n\n⚠️ Một số lỗi:\n" + "\n".join(errs[:5])
+                messagebox.showwarning("Hoàn tất một phần", summary, parent=dlg)
+            else:
+                self.dl_status_lbl.configure(text=f"🗑️ {summary}", text_color=GREEN)
+                dlg.destroy()
+                messagebox.showinfo("Hoàn tất", summary)
+
+        del_btn.configure(command=_do_delete)
+        ctk.CTkButton(
+            btn_row,
+            text=i18n.t("rm_rbx_add_dir", self.lang),
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            command=_add_custom_dir,
+        ).pack(side="left")
+        del_btn.pack(side="right")
+        ctk.CTkButton(
+            btn_row,
+            text="Đóng",
+            width=74,
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            command=dlg.destroy,
+        ).pack(side="right", padx=(0, 8))
 
     def _refresh_profile_list(self, cfg: dict | None = None) -> None:
         cfg = cfg or watchdog.load_config()

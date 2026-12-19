@@ -1,5 +1,5 @@
 {
-  "version": "1.2.1",
-  "notes": "Responsive window sizing, scrollable sidebar, and adaptive KPI/settings grids",
+  "version": "1.2.2",
+  "notes": "Auto-discover & delete installed Roblox versions from any location",
   "updated_at": "2026-12-19"
 }

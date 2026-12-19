@@ -53,6 +53,36 @@ class TestRobloxUpdater(unittest.TestCase):
             (p / "AppSettings.xml").write_text("<Settings/>", encoding="utf-8")
             self.assertTrue(roblox_updater._is_safe_roblox_dir(p))
 
+    def test_find_and_remove_custom_roblox_dir(self):
+        orig_kill = roblox_updater.watchdog.kill_process_name
+        roblox_updater.watchdog.kill_process_name = lambda *_a, **_k: None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ver_dir = Path(tmp) / "CustomLocation" / "version-abc123"
+                ver_dir.mkdir(parents=True)
+                exe_path = ver_dir / "RobloxPlayerBeta.exe"
+                exe_path.write_bytes(b"MZ")
+                (ver_dir / "AppSettings.xml").write_text("<Settings/>", encoding="utf-8")
+
+                found = roblox_updater.find_installed_roblox_dirs(str(exe_path))
+                self.assertIn(ver_dir.resolve(), found)
+
+                removed, errs = roblox_updater.remove_roblox_versions([ver_dir])
+                self.assertEqual(removed, 1)
+                self.assertEqual(errs, [])
+                self.assertFalse(ver_dir.exists())
+
+                # Non-Roblox folder should be refused safely
+                unsafe_dir = Path(tmp) / "RandomUserFolder"
+                unsafe_dir.mkdir()
+                (unsafe_dir / "important.txt").write_text("keep", encoding="utf-8")
+                removed2, errs2 = roblox_updater.remove_roblox_versions([unsafe_dir])
+                self.assertEqual(removed2, 0)
+                self.assertEqual(len(errs2), 1)
+                self.assertTrue((unsafe_dir / "important.txt").exists())
+        finally:
+            roblox_updater.watchdog.kill_process_name = orig_kill
+
 
 class TestVisionAndGrid(unittest.TestCase):
     def test_find_vn_popup_close_pos_ignores_white_titlebar(self):
