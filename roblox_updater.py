@@ -157,6 +157,21 @@ def _is_roblox_version_dir(candidate: Path) -> bool:
         return False
 
 
+def resolve_roblox_target_dir(raw_path: str) -> tuple[Path, Path]:
+    """Resolve user-supplied Roblox file or folder path into (install_dir, exe_path).
+
+    Supports both an executable path (e.g. D:\\Roblox\\RobloxPlayerBeta.exe)
+    and a plain/empty/new directory path (e.g. D:\\Roblox).
+    """
+    cleaned = (raw_path or "").strip().strip('"')
+    p = Path(cleaned)
+    if p.name.lower().endswith(".app"):
+        return p, p
+    if p.is_dir() or (not p.exists() and not p.suffix):
+        return p, p / watchdog.ROBLOX_PROCESS
+    return p.parent, p
+
+
 def _add_candidate_dir(found: list[Path], seen: set[str], candidate: Path | None) -> None:
     if candidate is None:
         return

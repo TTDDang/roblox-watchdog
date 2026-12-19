@@ -1,5 +1,5 @@
 {
-  "version": "1.2.3",
-  "notes": "Security-hardened bug/feedback reporter with malware & secret sanitization",
+  "version": "1.2.4",
+  "notes": "Allow selecting or creating new empty folders for Roblox install",
   "updated_at": "2026-12-19"
 }

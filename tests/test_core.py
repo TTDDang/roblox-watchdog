@@ -84,6 +84,27 @@ class TestRobloxUpdater(unittest.TestCase):
         finally:
             roblox_updater.watchdog.kill_process_name = orig_kill
 
+    def test_resolve_roblox_target_dir_supports_new_empty_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Existing directory without exe yet
+            empty_dir = Path(tmp) / "BrandNewRoblox"
+            empty_dir.mkdir()
+            d1, e1 = roblox_updater.resolve_roblox_target_dir(str(empty_dir))
+            self.assertEqual(d1, empty_dir)
+            self.assertEqual(e1, empty_dir / roblox_updater.watchdog.ROBLOX_PROCESS)
+
+            # Non-existent folder path (no suffix)
+            future_dir = Path(tmp) / "NotCreatedYet"
+            d2, e2 = roblox_updater.resolve_roblox_target_dir(str(future_dir))
+            self.assertEqual(d2, future_dir)
+            self.assertEqual(e2, future_dir / roblox_updater.watchdog.ROBLOX_PROCESS)
+
+            # Full exe path
+            exe_p = empty_dir / "RobloxPlayerBeta.exe"
+            d3, e3 = roblox_updater.resolve_roblox_target_dir(str(exe_p))
+            self.assertEqual(d3, empty_dir)
+            self.assertEqual(e3, exe_p)
+
 
 class TestVisionAndGrid(unittest.TestCase):
     def test_find_vn_popup_close_pos_ignores_white_titlebar(self):

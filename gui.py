@@ -689,7 +689,7 @@ class WatchdogGUI:
         path_card.pack(fill="x", pady=(0, 12))
         path_card.grid_columnconfigure(1, weight=1)
 
-        self._add_path_row(path_card, 0, "Roblox (.exe):", self.roblox_path_var)
+        self._add_path_row(path_card, 0, "Roblox (File / Thư mục):", self.roblox_path_var, allow_folder=True)
         self._add_path_row(path_card, 1, "Tool riêng (.exe):", self.app_path_var)
 
         coord_row = ctk.CTkFrame(path_card, fg_color="transparent")
@@ -950,7 +950,9 @@ class WatchdogGUI:
             pass
 
     # ── HELPERS ──────────────────────────────────────────────────
-    def _add_path_row(self, parent: ctk.CTkFrame, row: int, label: str, var: tk.StringVar) -> None:
+    def _add_path_row(
+        self, parent: ctk.CTkFrame, row: int, label: str, var: tk.StringVar, allow_folder: bool = False
+    ) -> None:
         pad_y = (12, 5) if row == 0 else (5, 5)
         ctk.CTkLabel(parent, text=label, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
             row=row, column=0, sticky="w", padx=(14, 8), pady=pad_y
@@ -958,18 +960,41 @@ class WatchdogGUI:
         ctk.CTkEntry(parent, textvariable=var, fg_color=INPUT_BG, border_color=BORDER).grid(
             row=row, column=1, sticky="ew", padx=6, pady=pad_y
         )
+        btn_box = ctk.CTkFrame(parent, fg_color="transparent")
+        btn_box.grid(row=row, column=2, padx=(6, 14), pady=pad_y)
+        if allow_folder:
+            ctk.CTkButton(
+                btn_box, text="📁 Thư mục", width=86, height=28, corner_radius=8,
+                fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#ffffff",
+                command=lambda v=var: self._browse_roblox_folder(v),
+            ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            parent, text="Chọn...", width=74, height=28, corner_radius=8,
-            fg_color=INPUT_BG, hover_color=BORDER,
+            btn_box, text="📄 File" if allow_folder else "Chọn...", width=66 if allow_folder else 74,
+            height=28, corner_radius=8, fg_color=INPUT_BG, hover_color=BORDER,
             command=lambda v=var: self._browse_file(v),
-        ).grid(row=row, column=2, padx=(6, 14), pady=pad_y)
+        ).pack(side="left")
 
     def _browse_file(self, var: tk.StringVar) -> None:
         path = filedialog.askopenfilename(
-            filetypes=[("Executable / Script", "*.exe;*.py;*.bat;*.ahk"), ("All files", "*.*")]
+            filetypes=[("Executable / App / Script", "*.exe;*.py;*.bat;*.sh;*.ahk;*.app"), ("All files", "*.*")]
         )
         if path:
-            var.set(path.replace("/", "\\"))
+            var.set(path.replace("/", "\\") if watchdog.IS_WINDOWS else path)
+            if var is self.roblox_path_var:
+                self._refresh_roblox_versions()
+
+    def _browse_roblox_folder(self, var: tk.StringVar) -> None:
+        folder = filedialog.askdirectory(
+            mustexist=False,
+            title="Chọn hoặc tạo thư mục cài đặt Roblox mới",
+        )
+        if not folder:
+            return
+        _dir, exe_p = roblox_updater.resolve_roblox_target_dir(folder)
+        exe_str = str(exe_p).replace("/", "\\") if watchdog.IS_WINDOWS else str(exe_p)
+        var.set(exe_str)
+        if var is self.roblox_path_var:
+            self._refresh_roblox_versions()
 
     def _toggle_token_visibility(self) -> None:
         self._token_visible = not self._token_visible
@@ -1097,10 +1122,18 @@ class WatchdogGUI:
             messagebox.showwarning("Chưa chọn phiên bản", "Hãy bấm nút 🔄 để tải danh sách phiên bản trước.")
             return
         exe_path_str = self.roblox_path_var.get().strip()
-        if not exe_path_str:
-            messagebox.showwarning("Thiếu thư mục", "Vui lòng chọn đường dẫn Roblox (.exe) trước.")
-            return
-        target_dir = Path(exe_path_str).parent
+        if not exe_path_str or "Path\\To\\" in exe_path_str or "Path/To/" in exe_path_str:
+            chosen_dir = filedialog.askdirectory(
+                mustexist=False,
+                title="Chọn hoặc tạo thư mục mới để tải Roblox vào",
+            )
+            if not chosen_dir:
+                return
+            exe_path_str = chosen_dir
+
+        target_dir, expected_exe = roblox_updater.resolve_roblox_target_dir(exe_path_str)
+        clean_exe_str = str(expected_exe).replace("/", "\\") if watchdog.IS_WINDOWS else str(expected_exe)
+        self.roblox_path_var.set(clean_exe_str)
 
         if not messagebox.askyesno(
             "Xác nhận tải Roblox",
@@ -1123,7 +1156,7 @@ class WatchdogGUI:
                     ),
                     clean_old_files=clean_old,
                 )
-                self.root.after(0, self._refresh_roblox_versions)
+                self.root.after(0, lambda: (self._refresh_roblox_versions(), self._save_ui_to_cfg()))
             except Exception as exc:
                 err_msg = f"❌ Lỗi tải Roblox: {exc}"
                 logging.getLogger("watchdog").error(err_msg)
