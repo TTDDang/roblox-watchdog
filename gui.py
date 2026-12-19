@@ -17,6 +17,7 @@ import pystray
 import app_updater
 import discord_bot
 import i18n
+import reporter
 import roblox_updater
 import watchdog
 
@@ -177,6 +178,19 @@ class WatchdogGUI:
                 command=self._open_publish_dialog,
             )
             self.publish_upd_btn.pack(side="left", padx=(6, 0))
+
+        self.report_btn = ctk.CTkButton(
+            brand,
+            text=i18n.t("btn_report", self.lang),
+            height=25,
+            corner_radius=7,
+            font=ctk.CTkFont("Segoe UI", 11),
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            text_color=MUTED,
+            command=self._open_report_dialog,
+        )
+        self.report_btn.pack(fill="x", pady=(5, 0))
 
         # Status Pills
         pills = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -2015,6 +2029,203 @@ class WatchdogGUI:
             hover_color=BORDER,
             command=dlg.destroy,
         ).pack(side="right", padx=(0, 8))
+
+    def _open_report_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title(i18n.t("rep_title", self.lang))
+        dlg.geometry("580x540")
+        dlg.minsize(480, 440)
+        dlg.configure(fg_color=BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text=i18n.t("rep_title", self.lang), font=ctk.CTkFont("Segoe UI", 15, "bold"), text_color=FG
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+
+        sec_banner = ctk.CTkLabel(
+            dlg,
+            text=i18n.t("rep_sec_note", self.lang),
+            font=ctk.CTkFont("Segoe UI", 11),
+            text_color=GREEN,
+            fg_color=GREEN_BG,
+            corner_radius=8,
+            wraplength=530,
+            justify="left",
+            padx=10,
+            pady=6,
+        )
+        sec_banner.pack(fill="x", padx=18, pady=(0, 10))
+
+        top_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        top_row.pack(fill="x", padx=18, pady=(0, 8))
+        cat_var = tk.StringVar(value="Bug")
+        ctk.CTkComboBox(
+            top_row,
+            variable=cat_var,
+            values=["Bug", "Feature Request", "Setup / Launcher", "Question"],
+            width=140,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+            button_color=ACCENT,
+        ).pack(side="left", padx=(0, 8))
+        title_var = tk.StringVar()
+        title_entry = ctk.CTkEntry(
+            top_row,
+            textvariable=title_var,
+            placeholder_text="Tóm tắt ngắn vấn đề bạn gặp...",
+            height=32,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+        )
+        title_entry.pack(side="left", fill="x", expand=True)
+        dlg.after(80, title_entry.focus_set)
+
+        desc_box = ctk.CTkTextbox(
+            dlg, height=96, fg_color=INPUT_BG, border_color=BORDER, border_width=1, corner_radius=8, wrap="word"
+        )
+        desc_box.pack(fill="x", padx=18, pady=(0, 8))
+
+        inc_logs_var = tk.BooleanVar(value=True)
+        chk_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        chk_row.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkSwitch(
+            chk_row,
+            text=i18n.t("rep_include_logs", self.lang),
+            variable=inc_logs_var,
+            font=ctk.CTkFont("Segoe UI", 11),
+            text_color=MUTED,
+            progress_color=ACCENT,
+        ).pack(side="left")
+
+        preview_box = ctk.CTkTextbox(
+            dlg,
+            fg_color="#0a0c10",
+            text_color="#cbd5e1",
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=8,
+            font=ctk.CTkFont("Consolas", 11),
+            wrap="word",
+        )
+        preview_box.pack(fill="both", expand=True, padx=18, pady=(0, 10))
+
+        def _build_safe_pair() -> tuple[str, str]:
+            return reporter.build_sanitized_report(
+                category=cat_var.get(),
+                title=title_var.get(),
+                description=desc_box.get("1.0", "end-1c"),
+                include_logs=inc_logs_var.get(),
+            )
+
+        def _refresh_preview() -> tuple[str, str]:
+            t_str, b_str = _build_safe_pair()
+            preview_box.configure(state="normal")
+            preview_box.delete("1.0", "end")
+            preview_box.insert("1.0", f"# {t_str}\n\n{b_str}")
+            preview_box.configure(state="disabled")
+            return t_str, b_str
+
+        _refresh_preview()
+
+        ctk.CTkButton(
+            chk_row,
+            text=i18n.t("rep_btn_preview", self.lang),
+            height=26,
+            width=120,
+            corner_radius=7,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            font=ctk.CTkFont("Segoe UI", 11),
+            command=_refresh_preview,
+        ).pack(side="right")
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+        def _send_github():
+            t_str, b_str = _refresh_preview()
+            if not title_var.get().strip() and not desc_box.get("1.0", "end-1c").strip():
+                messagebox.showwarning("Thiếu nội dung", "Vui lòng nhập tiêu đề hoặc mô tả lỗi trước khi gửi.", parent=dlg)
+                return
+            try:
+                reporter.open_github_issue_report(t_str, b_str)
+                logging.getLogger("watchdog").info("🌐 Đã mở trang gửi báo cáo an toàn trên GitHub Issues.")
+            except Exception as exc:
+                messagebox.showerror("Lỗi", f"Không thể mở trình duyệt: {exc}", parent=dlg)
+
+        def _copy_report():
+            t_str, b_str = _refresh_preview()
+            self.root.clipboard_clear()
+            self.root.clipboard_append(f"{t_str}\n\n{b_str}")
+            messagebox.showinfo("Đã copy", "Đã copy báo cáo đã làm sạch vào Clipboard!", parent=dlg)
+
+        ctk.CTkButton(
+            btn_row,
+            text=i18n.t("rep_btn_github", self.lang),
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=_send_github,
+        ).pack(side="left")
+        ctk.CTkButton(
+            btn_row,
+            text=i18n.t("rep_btn_copy", self.lang),
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            command=_copy_report,
+        ).pack(side="left", padx=(8, 0))
+
+        relay_url = (watchdog.load_config().get("feedback_relay_url") or "").strip()
+        if reporter.is_valid_https_relay_url(relay_url):
+            direct_btn = ctk.CTkButton(
+                btn_row,
+                text=i18n.t("rep_btn_direct", self.lang),
+                height=34,
+                corner_radius=8,
+                font=ctk.CTkFont("Segoe UI", 12, "bold"),
+                fg_color=GREEN,
+                hover_color=GREEN_HOVER,
+                text_color="#052e16",
+            )
+
+            def _send_direct():
+                t_str, b_str = _refresh_preview()
+                if not title_var.get().strip() and not desc_box.get("1.0", "end-1c").strip():
+                    messagebox.showwarning("Thiếu nội dung", "Vui lòng nhập tiêu đề hoặc mô tả lỗi.", parent=dlg)
+                    return
+                direct_btn.configure(state="disabled")
+
+                def _w():
+                    ok, msg = reporter.submit_relay_report(relay_url, t_str, b_str)
+                    self.root.after(0, lambda: _done_direct(ok, msg))
+
+                threading.Thread(target=_w, daemon=True).start()
+
+            def _done_direct(ok: bool, msg: str):
+                direct_btn.configure(state="normal")
+                if ok:
+                    messagebox.showinfo("Hoàn tất", msg, parent=dlg)
+                else:
+                    messagebox.showwarning("Không gửi được", msg, parent=dlg)
+
+            direct_btn.configure(command=_send_direct)
+            direct_btn.pack(side="left", padx=(8, 0))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Đóng",
+            width=70,
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            hover_color=BORDER,
+            command=dlg.destroy,
+        ).pack(side="right")
 
     def _poll_logs(self) -> None:
         while not self.log_queue.empty():

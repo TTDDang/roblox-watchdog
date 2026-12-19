@@ -1,5 +1,5 @@
 {
-  "version": "1.2.2",
-  "notes": "Auto-discover & delete installed Roblox versions from any location",
+  "version": "1.2.3",
+  "notes": "Security-hardened bug/feedback reporter with malware & secret sanitization",
   "updated_at": "2026-12-19"
 }

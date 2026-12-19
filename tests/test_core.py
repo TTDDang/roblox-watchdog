@@ -13,6 +13,7 @@ import app_updater
 import discord_bot
 import gui
 import i18n
+import reporter
 import roblox_updater
 import watchdog
 
@@ -229,6 +230,53 @@ class TestResponsiveLayout(unittest.TestCase):
         self.assertEqual(gui.WatchdogGUI._responsive_columns(1020), (4, 3, 2))
         self.assertEqual(gui.WatchdogGUI._responsive_columns(820), (2, 2, 2))
         self.assertEqual(gui.WatchdogGUI._responsive_columns(680), (2, 2, 1))
+
+
+class TestSafeReporter(unittest.TestCase):
+    def test_sanitize_blocks_malware_vectors_and_secrets(self):
+        fake_token = ".".join(["M" * 24, "AbCdEf", "x" * 27])
+        dirty = (
+            "\x1b[31mFAKE\x1b[0m \u202eevil.exe\u202c\n"
+            f"Token: {fake_token}\n"
+            "Key: " + "AIza" + "SyDummyTestKey1234567890abcdefg\n"
+            "Webhook: " + "https://discord.com/api/" + "webhooks/123456789/secretTokenHere\n"
+            "Path: C:\\Users\\VictimName\\Desktop\\secret.txt\n"
+            "UNC: \\\\192.168.1.99\\share\\dropper.exe\n"
+            "URI: javascript:alert(1) ms-msdt:/id file:///C:/bad.bat\n"
+            "Link: https://evil-dropper.example/payload.exe\n"
+            "Mention: @everyone ```injected```\n"
+            "=CMD|' /C calc'!A0\n"
+            "Blob: " + ("A" * 140)
+        )
+        clean = reporter.sanitize_untrusted_text(dirty, max_len=3000)
+        self.assertNotIn("\x1b", clean)
+        self.assertNotIn("\u202e", clean)
+        self.assertIn("[REDACTED-TOKEN]", clean)
+        self.assertIn("[REDACTED-API-KEY]", clean)
+        self.assertIn("[REDACTED-WEBHOOK]", clean)
+        self.assertIn("C:\\Users\\<USER>", clean)
+        self.assertNotIn("VictimName", clean)
+        self.assertIn("[BLOCKED-UNC-PATH]", clean)
+        self.assertIn("[BLOCKED-URI]:", clean)
+        self.assertIn("hxxps://evil-dropper.example/payload.exe", clean)
+        self.assertNotIn("https://evil-dropper", clean)
+        self.assertNotIn("@everyone", clean)
+        self.assertNotIn("```", clean)
+        self.assertIn("'=CMD|", clean)
+        self.assertIn("[REDACTED-BLOB]", clean)
+
+    def test_relay_url_must_be_public_https(self):
+        self.assertFalse(reporter.is_valid_https_relay_url(""))
+        self.assertFalse(reporter.is_valid_https_relay_url("http://example.com/hook"))
+        self.assertFalse(reporter.is_valid_https_relay_url("https://localhost/hook"))
+        self.assertFalse(reporter.is_valid_https_relay_url("file:///C:/Windows/System32"))
+        self.assertTrue(reporter.is_valid_https_relay_url("https://relay.example.com/report"))
+
+    def test_build_github_issue_url_valid_https(self):
+        title, body = reporter.build_sanitized_report("Bug", "Crash test", "Test https://evil.test/x", include_logs=False)
+        url = reporter.build_github_issue_url(title, body)
+        self.assertTrue(url.startswith("https://github.com/TTDDang/roblox-watchdog/issues/new?"))
+        self.assertIn("hxxps%3A%2F%2Fevil.test", url)
 
 
 if __name__ == "__main__":
