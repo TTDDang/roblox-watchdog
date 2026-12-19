@@ -137,5 +137,27 @@ class TestAgentActions(unittest.TestCase):
         self.assertEqual(discord_bot.extract_interaction_text(payload), "Hello [CLICK: 100, 200]")
 
 
+class TestCrossPlatform(unittest.TestCase):
+    def test_os_flags_and_subprocess_flags(self):
+        active_count = sum(bool(x) for x in (watchdog.IS_WINDOWS, watchdog.IS_MACOS, watchdog.IS_LINUX))
+        self.assertEqual(active_count, 1)
+        self.assertIsInstance(watchdog.SUBPROCESS_FLAGS, int)
+        if not watchdog.IS_WINDOWS:
+            self.assertEqual(watchdog.SUBPROCESS_FLAGS, 0)
+
+    def test_ram_usage_string_format(self):
+        ram = discord_bot.get_ram_usage_str()
+        self.assertIsInstance(ram, str)
+        self.assertTrue(len(ram) >= 1)
+
+    def test_get_running_processes_returns_dict(self):
+        procs = watchdog.get_running_processes()
+        self.assertIsInstance(procs, dict)
+        self.assertGreater(len(procs), 0)
+        sample_name, sample_pids = next(iter(procs.items()))
+        self.assertIsInstance(sample_name, str)
+        self.assertIsInstance(sample_pids, list)
+
+
 if __name__ == "__main__":
     unittest.main()

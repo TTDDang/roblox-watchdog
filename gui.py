@@ -772,7 +772,10 @@ class WatchdogGUI:
         overlay = tk.Toplevel(self.root)
         overlay.attributes("-fullscreen", True)
         overlay.attributes("-topmost", True)
-        overlay.attributes("-alpha", 0.25)
+        try:
+            overlay.attributes("-alpha", 0.25)
+        except Exception:
+            pass
         overlay.configure(bg="#000000", cursor="crosshair")
 
         tk.Label(
@@ -785,13 +788,18 @@ class WatchdogGUI:
             pady=8,
         ).place(relx=0.5, y=28, anchor="n")
 
-        def on_click(_event=None):
-            pt = watchdog.wintypes.POINT()
-            watchdog.user32.GetCursorPos(watchdog.ctypes.byref(pt))
-            var.set(f"{pt.x}, {pt.y}")
+        def on_click(event=None):
+            pos = watchdog.get_cursor_pos()
+            if pos is not None:
+                px, py = pos
+            elif event is not None:
+                px, py = int(event.x_root), int(event.y_root)
+            else:
+                px, py = 0, 0
+            var.set(f"{px}, {py}")
             overlay.destroy()
             self.root.deiconify()
-            logging.getLogger("watchdog").info(f"Đã lấy tọa độ {label.rstrip(':')}: ({pt.x}, {pt.y})")
+            logging.getLogger("watchdog").info(f"Đã lấy tọa độ {label.rstrip(':')}: ({px}, {py})")
 
         def on_cancel(_event=None):
             overlay.destroy()
@@ -1035,41 +1043,86 @@ class WatchdogGUI:
         except Exception as exc:
             messagebox.showerror("Lỗi cấu hình", f"Không thể lưu cấu hình: {exc}")
 
-    # ── WINDOWS STARTUP & SYSTEM TRAY ────────────────────────────
+    # ── OS STARTUP & SYSTEM TRAY ─────────────────────────────────
+    def _startup_entry_path(self) -> Path:
+        if watchdog.IS_MACOS:
+            return Path.home() / "Library" / "LaunchAgents" / "com.ttddang.robloxwatchdog.plist"
+        return Path.home() / ".config" / "autostart" / "roblox-watchdog.desktop"
+
     def _is_win_startup_enabled(self) -> bool:
-        res = subprocess.run(
-            ["schtasks", "/Query", "/TN", "RobloxWatchdog"],
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return res.returncode == 0
+        if watchdog.IS_WINDOWS:
+            res = subprocess.run(
+                ["schtasks", "/Query", "/TN", "RobloxWatchdog"],
+                capture_output=True,
+                creationflags=watchdog.SUBPROCESS_FLAGS,
+            )
+            return res.returncode == 0
+        return self._startup_entry_path().exists()
 
     def _set_win_startup(self, enable: bool) -> None:
-        task_name = "RobloxWatchdog"
-        if enable:
-            pythonw = Path(sys.executable).with_name("pythonw.exe")
-            if not pythonw.exists():
-                pythonw = Path(sys.executable)
-            gui_script = Path(__file__).resolve()
-            tr = f'"{pythonw}" "{gui_script}" --minimized'
-            res = subprocess.run(
-                ["schtasks", "/Create", "/TN", task_name, "/TR", tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"],
-                capture_output=True,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if res.returncode == 0:
-                logging.getLogger("watchdog").info("⚡ Đã bật tự khởi động chạy nền cùng Windows (Task Scheduler).")
-            else:
-                logging.getLogger("watchdog").warning(f"Không tạo được Task Scheduler: {res.stderr.strip()}")
-        else:
-            if self._is_win_startup_enabled():
-                subprocess.run(
-                    ["schtasks", "/Delete", "/TN", task_name, "/F"],
+        logger = logging.getLogger("watchdog")
+        gui_script = Path(__file__).resolve()
+        if watchdog.IS_WINDOWS:
+            task_name = "RobloxWatchdog"
+            if enable:
+                pythonw = Path(sys.executable).with_name("pythonw.exe")
+                if not pythonw.exists():
+                    pythonw = Path(sys.executable)
+                tr = f'"{pythonw}" "{gui_script}" --minimized'
+                res = subprocess.run(
+                    ["schtasks", "/Create", "/TN", task_name, "/TR", tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"],
                     capture_output=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    text=True,
+                    creationflags=watchdog.SUBPROCESS_FLAGS,
                 )
-                logging.getLogger("watchdog").info("Đã tắt tự khởi động cùng Windows.")
+                if res.returncode == 0:
+                    logger.info("⚡ Đã bật tự khởi động chạy nền cùng Windows (Task Scheduler).")
+                else:
+                    logger.warning(f"Không tạo được Task Scheduler: {res.stderr.strip()}")
+            else:
+                if self._is_win_startup_enabled():
+                    subprocess.run(
+                        ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                        capture_output=True,
+                        creationflags=watchdog.SUBPROCESS_FLAGS,
+                    )
+                    logger.info("Đã tắt tự khởi động cùng Windows.")
+            return
+
+        entry_path = self._startup_entry_path()
+        if enable:
+            entry_path.parent.mkdir(parents=True, exist_ok=True)
+            if watchdog.IS_MACOS:
+                plist = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                    '<plist version="1.0">\n<dict>\n'
+                    "  <key>Label</key><string>com.ttddang.robloxwatchdog</string>\n"
+                    "  <key>ProgramArguments</key>\n  <array>\n"
+                    f"    <string>{sys.executable}</string>\n"
+                    f"    <string>{gui_script}</string>\n"
+                    "    <string>--minimized</string>\n  </array>\n"
+                    "  <key>RunAtLoad</key><true/>\n"
+                    "</dict>\n</plist>\n"
+                )
+                entry_path.write_text(plist, encoding="utf-8")
+                logger.info("⚡ Đã bật tự khởi động cùng macOS (LaunchAgent).")
+            else:
+                desktop = (
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Roblox Watchdog\n"
+                    f'Exec="{sys.executable}" "{gui_script}" --minimized\n'
+                    "X-GNOME-Autostart-enabled=true\n"
+                    "Terminal=false\n"
+                )
+                entry_path.write_text(desktop, encoding="utf-8")
+                logger.info("⚡ Đã bật tự khởi động cùng Linux (~/.config/autostart).")
+        else:
+            if entry_path.exists():
+                entry_path.unlink(missing_ok=True)
+                logger.info("Đã tắt tự khởi động cùng hệ điều hành.")
 
     def _create_tray_image(self) -> Image.Image:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -1080,19 +1133,25 @@ class WatchdogGUI:
         return img
 
     def _hide_to_tray(self) -> None:
-        self.root.withdraw()
         if self.tray_icon is not None:
+            self.root.withdraw()
             return
-        menu = pystray.Menu(
-            pystray.MenuItem("Mở Roblox Watchdog", lambda _ic, _it: self.root.after(0, self._show_from_tray), default=True),
-            pystray.MenuItem("Bắt đầu / Dừng giám sát", lambda _ic, _it: self.root.after(0, self._toggle_watchdog)),
-            pystray.MenuItem("Khôi phục game ngay", lambda _ic, _it: self.root.after(0, self._trigger_recover)),
-            pystray.MenuItem("🔁 Khởi động lại app", lambda _ic, _it: self.root.after(0, self._restart_app)),
-            pystray.MenuItem("🚨 Khẩn cấp (Tắt hết)", lambda _ic, _it: self.root.after(0, self._emergency_exit)),
-            pystray.MenuItem("Thoát Watchdog", lambda _ic, _it: self.root.after(0, self._on_close)),
-        )
-        self.tray_icon = pystray.Icon("RobloxWatchdog", self._create_tray_image(), "Roblox Watchdog", menu)
-        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("Mở Roblox Watchdog", lambda _ic, _it: self.root.after(0, self._show_from_tray), default=True),
+                pystray.MenuItem("Bắt đầu / Dừng giám sát", lambda _ic, _it: self.root.after(0, self._toggle_watchdog)),
+                pystray.MenuItem("Khôi phục game ngay", lambda _ic, _it: self.root.after(0, self._trigger_recover)),
+                pystray.MenuItem("🔁 Khởi động lại app", lambda _ic, _it: self.root.after(0, self._restart_app)),
+                pystray.MenuItem("🚨 Khẩn cấp (Tắt hết)", lambda _ic, _it: self.root.after(0, self._emergency_exit)),
+                pystray.MenuItem("Thoát Watchdog", lambda _ic, _it: self.root.after(0, self._on_close)),
+            )
+            self.tray_icon = pystray.Icon("RobloxWatchdog", self._create_tray_image(), "Roblox Watchdog", menu)
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+            self.root.withdraw()
+        except Exception as exc:
+            logging.getLogger("watchdog").warning(f"System tray không khả dụng trên hệ thống này ({exc}); thu nhỏ cửa sổ.")
+            self.tray_icon = None
+            self.root.iconify()
 
     def _show_from_tray(self) -> None:
         if self.tray_icon is not None:
@@ -1153,7 +1212,7 @@ class WatchdogGUI:
         self.cancel_shutdown_timer(silent=True)
 
         if mode == "restart":
-            subprocess.run(["shutdown", "/r", "/t", str(seconds)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            watchdog.schedule_os_power("restart", seconds)
             self.shutdown_mode_label = "Restart PC"
         elif mode == "apps_only":
             self.shutdown_mode_label = "Tắt Game & Tool"
@@ -1172,7 +1231,7 @@ class WatchdogGUI:
             self.custom_timer.daemon = True
             self.custom_timer.start()
         else:
-            subprocess.run(["shutdown", "/s", "/t", str(seconds)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            watchdog.schedule_os_power("shutdown", seconds)
             self.shutdown_mode_label = "Tắt PC"
 
         self.shutdown_target_ts = time.time() + seconds
@@ -1191,7 +1250,7 @@ class WatchdogGUI:
         if self.custom_timer:
             self.custom_timer.cancel()
             self.custom_timer = None
-        subprocess.run(["shutdown", "/a"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        watchdog.abort_os_power()
         self.shutdown_target_ts = None
         self.shutdown_total_secs = 0
         self.shutdown_mode_label = ""
@@ -1303,7 +1362,7 @@ class WatchdogGUI:
 
     def _open_captures(self) -> None:
         watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
-        os.startfile(str(watchdog.CAPTURES_DIR))
+        watchdog.open_path(watchdog.CAPTURES_DIR)
 
     def _restart_app(self) -> None:
         """Cleanly restart Watchdog GUI (inherits Admin privileges without UAC prompt)."""
@@ -1428,9 +1487,27 @@ class WatchdogGUI:
 
 
 def main() -> None:
-    root = ctk.CTk()
-    WatchdogGUI(root)
-    root.mainloop()
+    try:
+        root = ctk.CTk()
+        WatchdogGUI(root)
+        root.mainloop()
+    except Exception as exc:
+        import traceback
+
+        err_txt = traceback.format_exc()
+        crash_file = watchdog.BASE_DIR / "watchdog_crash.log"
+        try:
+            crash_file.write_text(err_txt, encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            messagebox.showerror(
+                "Roblox Watchdog - Startup Error",
+                f"Không thể khởi động giao diện:\n{exc}\n\nChi tiết đã lưu tại: {crash_file}",
+            )
+        except Exception:
+            print(err_txt, file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":

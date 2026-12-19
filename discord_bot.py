@@ -149,6 +149,13 @@ def call_gemini_interactions(
     return extract_interaction_text(data), data.get("id")
 
 
+def grab_screen_image():
+    """Capture screen across Windows, macOS, and Linux (Wayland/X11)."""
+    if watchdog.IS_WINDOWS:
+        return ImageGrab.grab(None, False, False)
+    return ImageGrab.grab()
+
+
 class MEMORYSTATUSEX(ctypes.Structure):
     _fields_ = [
         ("dwLength", ctypes.c_ulong),
@@ -165,12 +172,51 @@ class MEMORYSTATUSEX(ctypes.Structure):
 
 def get_ram_usage_str() -> str:
     try:
-        stat = MEMORYSTATUSEX()
-        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-            total_gb = stat.ullTotalPhys / (1024**3)
-            used_gb = (stat.ullTotalPhys - stat.ullAvailPhys) / (1024**3)
-            return f"{stat.dwMemoryLoad}% ({used_gb:.1f}/{total_gb:.1f} GB)"
+        if watchdog.IS_WINDOWS:
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_gb = stat.ullTotalPhys / (1024**3)
+                used_gb = (stat.ullTotalPhys - stat.ullAvailPhys) / (1024**3)
+                return f"{stat.dwMemoryLoad}% ({used_gb:.1f}/{total_gb:.1f} GB)"
+        elif watchdog.IS_LINUX and Path("/proc/meminfo").exists():
+            info: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    nums = v.strip().split()
+                    if nums and nums[0].isdigit():
+                        info[k] = int(nums[0])
+            total_kb = info.get("MemTotal", 0)
+            avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+            if total_kb > 0:
+                used_kb = max(0, total_kb - avail_kb)
+                pct = int(round((used_kb / total_kb) * 100))
+                return f"{pct}% ({used_kb / (1024**2):.1f}/{total_kb / (1024**2):.1f} GB)"
+        elif watchdog.IS_MACOS:
+            tot_res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
+            vm_res = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3)
+            if tot_res.returncode == 0 and vm_res.returncode == 0:
+                total_bytes = int(tot_res.stdout.strip())
+                page_size = 4096
+                m_ps = re.search(r"page size of (\d+) bytes", vm_res.stdout)
+                if m_ps:
+                    page_size = int(m_ps.group(1))
+                counts: dict[str, int] = {}
+                for ln in vm_res.stdout.splitlines():
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        val_str = v.strip().rstrip(".")
+                        if val_str.isdigit():
+                            counts[k.strip()] = int(val_str)
+                used_pages = (
+                    counts.get("Pages active", 0)
+                    + counts.get("Pages wired down", 0)
+                    + counts.get("Pages occupied by compressor", 0)
+                )
+                used_bytes = used_pages * page_size
+                pct = min(100, int(round((used_bytes / max(1, total_bytes)) * 100)))
+                return f"{pct}% ({used_bytes / (1024**3):.1f}/{total_bytes / (1024**3):.1f} GB)"
     except Exception:
         pass
     return "—"
@@ -194,14 +240,14 @@ class ConfirmPowerView(discord.ui.View):
             return
         logger = logging.getLogger("watchdog")
         if self.action == "shutdown":
-            subprocess.run(["shutdown", "/s", "/t", "30"], creationflags=subprocess.CREATE_NO_WINDOW)
+            watchdog.schedule_os_power("shutdown", 30)
             logger.warning("Đã nhận lệnh Tắt PC từ Discord (sau 30 giây).")
             await interaction.response.edit_message(
                 content="⏻ **PC sẽ TẮT sau 30 giây!** Bấm nút bên dưới nếu muốn hủy.",
                 view=CancelPowerView(self.owner_id),
             )
         elif self.action == "restart":
-            subprocess.run(["shutdown", "/r", "/t", "30"], creationflags=subprocess.CREATE_NO_WINDOW)
+            watchdog.schedule_os_power("restart", 30)
             logger.warning("Đã nhận lệnh Khởi động lại PC từ Discord (sau 30 giây).")
             await interaction.response.edit_message(
                 content="🔁 **PC sẽ KHỞI ĐỘNG LẠI sau 30 giây!** Bấm nút bên dưới nếu muốn hủy.",
@@ -225,7 +271,7 @@ class CancelPowerView(discord.ui.View):
         if self.owner_id and interaction.user.id != self.owner_id:
             await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
             return
-        subprocess.run(["shutdown", "/a"], creationflags=subprocess.CREATE_NO_WINDOW)
+        watchdog.abort_os_power()
         logging.getLogger("watchdog").info("Đã hủy lệnh Shutdown/Restart PC từ Discord.")
         await interaction.response.edit_message(content="✅ Đã **hủy lệnh tắt/khởi động lại PC** thành công!", view=None)
 
@@ -487,7 +533,7 @@ class SystemActionSelect(discord.ui.Select):
         elif choice == "schedule_shutdown":
             await interaction.response.send_modal(ShutdownTimerModal(self.controller))
         elif choice == "lock":
-            ctypes.windll.user32.LockWorkStation()
+            watchdog.lock_workstation()
             await interaction.response.send_message("🔒 Đã **khóa màn hình PC**.", ephemeral=True)
         elif choice == "shutdown":
             await interaction.response.send_message(
@@ -553,10 +599,10 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.defer(thinking=False)
         try:
             watchdog.set_keep_awake(True)
-            watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+            watchdog.wake_compositor()
             await asyncio.sleep(0.15)
 
-            img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+            img = await asyncio.to_thread(grab_screen_image)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             img.close()
@@ -579,10 +625,10 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.defer(thinking=False)
         try:
             watchdog.set_keep_awake(True)
-            watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+            watchdog.wake_compositor()
             await asyncio.sleep(0.15)
 
-            img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+            img = await asyncio.to_thread(grab_screen_image)
             grid_img = await asyncio.to_thread(draw_coordinate_grid, img, 200)
             img.close()
             buf = io.BytesIO()
@@ -680,9 +726,9 @@ class DiscordController:
         watchdog.CAPTURES_DIR.mkdir(exist_ok=True)
         snap_path = watchdog.CAPTURES_DIR / "discord_agent_screen.png"
         watchdog.set_keep_awake(True)
-        watchdog.user32.mouse_event(watchdog.MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+        watchdog.wake_compositor()
         await asyncio.sleep(0.15)
-        img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+        img = await asyncio.to_thread(grab_screen_image)
         w, h = img.size
         buf = io.BytesIO()
         img.save(buf, format="PNG")
@@ -724,7 +770,7 @@ class DiscordController:
 
             if executed_notes:
                 await asyncio.sleep(0.8)
-                after_img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+                after_img = await asyncio.to_thread(grab_screen_image)
                 buf_after = io.BytesIO()
                 after_img.save(buf_after, format="PNG")
                 after_img.close()
@@ -884,7 +930,7 @@ class DiscordController:
                     encoding="utf-8",
                     errors="ignore",
                     timeout=200,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    creationflags=watchdog.SUBPROCESS_FLAGS,
                 )
 
             t0 = time.time()
@@ -1298,7 +1344,7 @@ class DiscordController:
             clicks = mag if huong.value == "up" else -mag
             await asyncio.to_thread(watchdog.scroll_at, x, y, clicks)
             await asyncio.sleep(0.4)
-            img = await asyncio.to_thread(ImageGrab.grab, None, False, False)
+            img = await asyncio.to_thread(grab_screen_image)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             img.close()

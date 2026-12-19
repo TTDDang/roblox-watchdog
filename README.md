@@ -1,8 +1,8 @@
-# Windows Process Watchdog & Discord Remote Controller
+# Cross-Platform Process Watchdog & Discord Remote Controller
 
-A lightweight Windows automation utility built with Python, Win32 API (`ctypes`), `CustomTkinter`, and `discord.py` to supervise long-running desktop applications, automatically recover from crashes/freezes, and monitor or control a home PC remotely from a phone via Discord.
+A lightweight process automation utility built with Python, `CustomTkinter`, and `discord.py` to supervise long-running desktop applications across **Windows 10/11**, **macOS**, and **Linux**, automatically recover from crashes/freezes, and monitor or control a machine remotely from a phone via Discord.
 
-> Built and battle-tested over multi-day unattended sessions on Windows 10/11.
+> Built and battle-tested over multi-day unattended sessions on Windows 10/11, with native platform adapters for macOS and Linux.
 
 ---
 
@@ -43,7 +43,8 @@ roblox-watchdog/
 ├── discord_bot.py       # Discord Bot persistent UI views, modals, slash commands & grid overlay
 ├── roblox_updater.py    # Official CDN manifest downloader with MD5 verification & safe cleanup
 ├── i18n.py              # Multi-language dictionary (vi, en, zh, es, pt)
-├── start_watchdog.bat   # Windows launcher (requests elevation and starts pythonw gui.py)
+├── start_watchdog.bat   # Windows launcher (auto-detects Python, installs deps, surfaces errors)
+├── start_watchdog.sh    # macOS & Linux launcher (.venv bootstrap + launches gui.py)
 ├── config.example.json  # Template configuration (copy to config.json; secrets excluded by .gitignore)
 ├── requirements.txt     # Python dependencies
 └── tests/
@@ -54,23 +55,33 @@ roblox-watchdog/
 
 ## Quick Start
 
-1. **Install Python 3.11+** on Windows and clone the repository:
-   ```powershell
-   git clone https://github.com/TTDDang/roblox-watchdog.git
-   cd roblox-watchdog
-   python -m pip install -r requirements.txt
+### Windows 10 / 11
+1. Install **Python 3.10+** (check **"Add python.exe to PATH"** and **"tcl/tk and IDLE"**, or run `winget install Python.Python.3.12`) and clone/download the repository.
+2. Double-click **`start_watchdog.bat`** — it automatically finds Python (skipping Microsoft Store stubs), creates `.venv` and installs `requirements.txt` on the first run if needed, and displays clear diagnostics if anything is missing.
+
+### macOS & Linux
+1. Ensure Python 3.10+ and Tk are installed:
+   - **macOS:** `brew install python python-tk` (grant **Screen Recording** & **Accessibility** permissions when prompted).
+   - **Debian / Ubuntu:** `sudo apt update && sudo apt install -y python3 python3-venv python3-tk xdotool`
+   - **Fedora / Arch:** `sudo dnf install -y python3 python3-tkinter xdotool` or `sudo pacman -S python tk xdotool`
+2. Run the launcher:
+   ```bash
+   chmod +x start_watchdog.sh
+   ./start_watchdog.sh
    ```
-2. **Initialize config:**
-   Copy `config.example.json` to `config.json` (or launch the app once to auto-generate it) and configure your paths / optional Discord Bot credentials in the GUI.
-3. **Run:**
-   - Double-click `start_watchdog.bat`, or run directly:
-     ```powershell
-     python gui.py
-     ```
-4. **Run unit tests:**
-   ```powershell
-   python -m unittest discover -s tests -v
-   ```
+
+### Manual / Developer Run
+```bash
+git clone https://github.com/TTDDang/roblox-watchdog.git
+cd roblox-watchdog
+python -m pip install -r requirements.txt
+python gui.py
+```
+
+### Run Unit Tests
+```bash
+python -m unittest discover -s tests -v
+```
 
 ---
 

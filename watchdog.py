@@ -1,9 +1,10 @@
 import ctypes
-from ctypes import wintypes
 import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -12,12 +13,10 @@ import time
 import urllib.request
 import uuid
 
-# Win32 API setup (zero external dependencies)
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-try:
-    user32.SetProcessDPIAware()
-except Exception:
-    pass
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 WM_CLOSE = 0x0010
 WM_NULL = 0x0000
@@ -32,12 +31,78 @@ WHEEL_DELTA = 120
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
+KEYEVENTF_KEYUP = 0x0002
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = None
+kernel32 = None
+wintypes = None
+RECT = None
+WNDENUMPROC = None
+
+if IS_WINDOWS:
+    from ctypes import wintypes as _wintypes
+
+    wintypes = _wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.restype = wintypes.BOOL
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
+    user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_ulong]
+    user32.mouse_event.restype = None
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_ulong]
+    user32.keybd_event.restype = None
 
 
 def set_keep_awake(enable: bool) -> None:
     """Prevent Windows from suspending DWM/display composition while Watchdog is running."""
+    if not IS_WINDOWS or kernel32 is None:
+        return
     try:
         flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enable else ES_CONTINUOUS
         kernel32.SetThreadExecutionState(flags)
@@ -45,57 +110,66 @@ def set_keep_awake(enable: bool) -> None:
         pass
 
 
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
+def open_path(target: str | Path) -> None:
+    """Open a file, folder, or URI across Windows, macOS, and Linux."""
+    t_str = str(target)
+    if IS_WINDOWS:
+        os.startfile(t_str)
+    elif IS_MACOS:
+        subprocess.Popen(["open", t_str])
+    else:
+        subprocess.Popen(["xdg-open", t_str])
 
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def get_cursor_pos() -> tuple[int, int] | None:
+    if IS_WINDOWS and user32 is not None and wintypes is not None:
+        pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    return None
 
-user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-user32.EnumWindows.restype = wintypes.BOOL
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.restype = wintypes.BOOL
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.GetWindowTextLengthW.restype = ctypes.c_int
-user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowTextW.restype = ctypes.c_int
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-user32.IsHungAppWindow.argtypes = [wintypes.HWND]
-user32.IsHungAppWindow.restype = wintypes.BOOL
-user32.SendMessageTimeoutW.argtypes = [
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-    wintypes.UINT,
-    wintypes.UINT,
-    ctypes.POINTER(ctypes.c_ulong),
-]
-user32.SendMessageTimeoutW.restype = wintypes.LPARAM
-user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.PostMessageW.restype = wintypes.BOOL
-user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
-user32.GetWindowRect.restype = wintypes.BOOL
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wintypes.BOOL
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetForegroundWindow.restype = wintypes.BOOL
-user32.GetForegroundWindow.argtypes = []
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-user32.SetCursorPos.restype = wintypes.BOOL
-user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_ulong]
-user32.mouse_event.restype = None
-user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_ulong]
-user32.keybd_event.restype = None
 
-KEYEVENTF_KEYUP = 0x0002
+def lock_workstation() -> None:
+    if IS_WINDOWS and user32 is not None:
+        user32.LockWorkStation()
+    elif IS_MACOS:
+        subprocess.run(["pmset", "displaysleepnow"], capture_output=True)
+    else:
+        subprocess.run(["loginctl", "lock-session"], capture_output=True)
+
+
+def schedule_os_power(action: str, seconds: int) -> None:
+    """Schedule OS shutdown or restart cross-platform."""
+    secs = max(30, int(seconds))
+    mins = max(1, (secs + 59) // 60)
+    if IS_WINDOWS:
+        flag = "/r" if action == "restart" else "/s"
+        subprocess.run(["shutdown", "/a"], capture_output=True, creationflags=SUBPROCESS_FLAGS)
+        subprocess.run(["shutdown", flag, "/t", str(secs)], capture_output=True, creationflags=SUBPROCESS_FLAGS)
+    elif IS_MACOS:
+        if secs <= 60:
+            verb = "restart" if action == "restart" else "shut down"
+            subprocess.Popen(["osascript", "-e", f'tell application "System Events" to {verb}'])
+        else:
+            flag = "-r" if action == "restart" else "-h"
+            subprocess.Popen(["shutdown", flag, f"+{mins}"])
+    else:
+        flag = "-r" if action == "restart" else "-h"
+        subprocess.Popen(["shutdown", flag, f"+{mins}"])
+
+
+def abort_os_power() -> None:
+    if IS_WINDOWS:
+        subprocess.run(["shutdown", "/a"], capture_output=True, creationflags=SUBPROCESS_FLAGS)
+    else:
+        subprocess.run(["shutdown", "-c"], capture_output=True)
+
+
+def wake_compositor() -> None:
+    if IS_WINDOWS and user32 is not None:
+        user32.mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+
+
 VK_MAP = {
     "esc": 0x1B, "escape": 0x1B, "enter": 0x0D, "return": 0x0D,
     "space": 0x20, "tab": 0x09, "backspace": 0x08,
@@ -103,20 +177,40 @@ VK_MAP = {
     "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74,
     "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
 }
+MAC_KEYCODE_MAP = {
+    "esc": 53, "escape": 53, "enter": 36, "return": 36,
+    "space": 49, "tab": 48, "backspace": 51,
+    "up": 126, "down": 125, "left": 123, "right": 124,
+}
 
 
 def press_key(key_name: str) -> bool:
-    """Press and release a keyboard key by name (e.g. 'space', 'esc', 'enter', 'e', 'f1')."""
+    """Press and release a keyboard key by name across Windows, macOS, and Linux."""
     k = key_name.strip().lower()
-    vk = VK_MAP.get(k)
-    if vk is None and len(k) == 1 and k.isalnum():
-        vk = ord(k.upper())
-    if vk is None:
+    if IS_WINDOWS and user32 is not None:
+        vk = VK_MAP.get(k)
+        if vk is None and len(k) == 1 and k.isalnum():
+            vk = ord(k.upper())
+        if vk is None:
+            return False
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.08)
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        return True
+    if IS_MACOS:
+        if k in MAC_KEYCODE_MAP:
+            subprocess.run(["osascript", "-e", f'tell application "System Events" to key code {MAC_KEYCODE_MAP[k]}'], capture_output=True)
+            return True
+        if len(k) == 1 and k.isalnum():
+            subprocess.run(["osascript", "-e", f'tell application "System Events" to keystroke "{k}"'], capture_output=True)
+            return True
         return False
-    user32.keybd_event(vk, 0, 0, 0)
-    time.sleep(0.08)
-    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-    return True
+    if shutil.which("xdotool"):
+        xdo_map = {"esc": "Escape", "enter": "Return", "space": "space", "tab": "Tab", "backspace": "BackSpace", "up": "Up", "down": "Down", "left": "Left", "right": "Right"}
+        sym = xdo_map.get(k, k)
+        subprocess.run(["xdotool", "key", sym], capture_output=True)
+        return True
+    return False
 
 
 def is_internet_online(timeout: float = 4.0) -> bool:
@@ -127,8 +221,9 @@ def is_internet_online(timeout: float = 4.0) -> bool:
     except OSError:
         return False
 
-ROBLOX_PROCESS = "RobloxPlayerBeta.exe"
-WERFAULT_PROCESS = "WerFault.exe"
+
+ROBLOX_PROCESS = "RobloxPlayerBeta.exe" if IS_WINDOWS else ("RobloxPlayer" if IS_MACOS else "sober")
+WERFAULT_PROCESS = "WerFault.exe" if IS_WINDOWS else ""
 DISCONNECT_LOG_MARKERS = (
     "Lost connection with the server",
     "You were kicked from this experience",
@@ -188,25 +283,38 @@ def load_config() -> dict:
 
 
 def get_running_processes() -> dict[str, list[int]]:
-    """Return a mapping of lowercase process name -> list of PIDs using tasklist."""
-    result = subprocess.run(
-        ["tasklist", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    """Return a mapping of lowercase process name -> list of PIDs (Windows, macOS, Linux)."""
     procs: dict[str, list[int]] = {}
+    if IS_WINDOWS:
+        result = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line or not line.startswith('"'):
+                continue
+            parts = [p.strip('"') for p in line.split('","')]
+            if len(parts) >= 2:
+                name = parts[0].lower()
+                try:
+                    pid = int(parts[1])
+                    procs.setdefault(name, []).append(pid)
+                except ValueError:
+                    continue
+        return procs
+
+    result = subprocess.run(["ps", "-eo", "pid=,comm="], capture_output=True, text=True, errors="ignore")
     for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line or not line.startswith('"'):
-            continue
-        parts = [p.strip('"') for p in line.split('","')]
-        if len(parts) >= 2:
-            name = parts[0].lower()
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
             try:
-                pid = int(parts[1])
+                pid = int(parts[0])
+                name = Path(parts[1]).name.lower()
                 procs.setdefault(name, []).append(pid)
             except ValueError:
                 continue
@@ -215,6 +323,8 @@ def get_running_processes() -> dict[str, list[int]]:
 
 def enum_visible_windows() -> list[tuple[int, int, str]]:
     """Return list of (hwnd, pid, title) for all visible top-level windows."""
+    if not IS_WINDOWS or user32 is None or WNDENUMPROC is None or wintypes is None:
+        return []
     windows: list[tuple[int, int, str]] = []
 
     def callback(hwnd, _lparam):
@@ -236,6 +346,8 @@ def enum_visible_windows() -> list[tuple[int, int, str]]:
 
 
 def is_window_hung(hwnd: int, timeout_ms: int = 1500) -> bool:
+    if not IS_WINDOWS or user32 is None:
+        return False
     if user32.IsHungAppWindow(hwnd):
         return True
     res = ctypes.c_ulong(0)
@@ -272,29 +384,43 @@ def find_error_windows(
 
 
 def kill_pid(pid: int) -> None:
-    subprocess.run(
-        ["taskkill", "/F", "/T", "/PID", str(pid)],
-        capture_output=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    if IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def kill_process_name(name: str) -> None:
     if not name:
         return
-    subprocess.run(
-        ["taskkill", "/F", "/IM", name],
-        capture_output=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    if IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", name],
+            capture_output=True,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+    else:
+        subprocess.run(["pkill", "-9", "-f", name], capture_output=True)
 
 
 def check_roblox_log_disconnect(session_start_ts: float) -> str | None:
     """Check latest Roblox log modified after session_start_ts for disconnect messages."""
-    local_app = os.environ.get("LOCALAPPDATA")
-    if not local_app:
-        return None
-    log_dir = Path(local_app) / "Roblox" / "logs"
+    if IS_WINDOWS:
+        local_app = os.environ.get("LOCALAPPDATA")
+        if not local_app:
+            return None
+        log_dir = Path(local_app) / "Roblox" / "logs"
+    elif IS_MACOS:
+        log_dir = Path.home() / "Library" / "Logs" / "Roblox"
+    else:
+        log_dir = Path.home() / ".var" / "app" / "org.vinegarhq.Sober" / "data" / "sober" / "roblox" / "logs"
     if not log_dir.exists():
         return None
     try:
@@ -329,33 +455,45 @@ def check_roblox_log_disconnect(session_start_ts: float) -> str | None:
 
 
 def click_at(x: int, y: int) -> None:
-    user32.SetCursorPos(x, y)
-    time.sleep(0.05)
-    # Trigger real mouse-move events so Roblox UI updates hover state (pointer -> hand)
-    user32.mouse_event(MOUSEEVENTF_MOVE, 2, 0, 0, 0)
-    time.sleep(0.05)
-    user32.mouse_event(MOUSEEVENTF_MOVE, -2, 0, 0, 0)
-    time.sleep(0.15)
-    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.12)
-    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    if IS_WINDOWS and user32 is not None:
+        user32.SetCursorPos(x, y)
+        time.sleep(0.05)
+        # Trigger real mouse-move events so Roblox UI updates hover state (pointer -> hand)
+        user32.mouse_event(MOUSEEVENTF_MOVE, 2, 0, 0, 0)
+        time.sleep(0.05)
+        user32.mouse_event(MOUSEEVENTF_MOVE, -2, 0, 0, 0)
+        time.sleep(0.15)
+        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        time.sleep(0.12)
+        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    elif IS_MACOS and shutil.which("cliclick"):
+        subprocess.run(["cliclick", f"c:{x},{y}"], capture_output=True)
+    elif shutil.which("xdotool"):
+        subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], capture_output=True)
 
 
 def scroll_at(x: int | None = None, y: int | None = None, clicks: int = -5) -> None:
     """Move cursor (optional) and scroll mouse wheel. Positive = up, negative = down."""
-    if x is not None and y is not None:
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.05)
-        user32.mouse_event(MOUSEEVENTF_MOVE, 2, 0, 0, 0)
-        time.sleep(0.05)
-        user32.mouse_event(MOUSEEVENTF_MOVE, -2, 0, 0, 0)
-        time.sleep(0.1)
+    if IS_WINDOWS and user32 is not None:
+        if x is not None and y is not None:
+            user32.SetCursorPos(int(x), int(y))
+            time.sleep(0.05)
+            user32.mouse_event(MOUSEEVENTF_MOVE, 2, 0, 0, 0)
+            time.sleep(0.05)
+            user32.mouse_event(MOUSEEVENTF_MOVE, -2, 0, 0, 0)
+            time.sleep(0.1)
 
-    step = 1 if clicks > 0 else -1
-    for _ in range(abs(int(clicks))):
-        dw_data = ctypes.c_uint32(step * WHEEL_DELTA).value
-        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, dw_data, 0)
-        time.sleep(0.04)
+        step = 1 if clicks > 0 else -1
+        for _ in range(abs(int(clicks))):
+            dw_data = ctypes.c_uint32(step * WHEEL_DELTA).value
+            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, dw_data, 0)
+            time.sleep(0.04)
+    elif shutil.which("xdotool"):
+        if x is not None and y is not None:
+            subprocess.run(["xdotool", "mousemove", str(int(x)), str(int(y))], capture_output=True)
+        btn = "4" if clicks > 0 else "5"
+        for _ in range(abs(int(clicks))):
+            subprocess.run(["xdotool", "click", btn], capture_output=True)
 
 
 def find_vn_popup_close_pos(img=None) -> tuple[int, int] | None:
@@ -492,12 +630,12 @@ def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event
         raise ValueError("Chưa cấu hình 'roblox_exe_path', 'place_id' hoặc 'private_server_url' trong config.json")
 
     logger.info(f"Đang mở Roblox: {target}")
-    os.startfile(target)
+    open_path(target)
 
 
 def launch_my_app(cfg: dict, logger: logging.Logger) -> int | None:
     app_path_str = (cfg.get("my_app_path") or "").strip()
-    if not app_path_str or "Path\\To\\YourTool" in app_path_str:
+    if not app_path_str or "Path\\To\\YourTool" in app_path_str or "CompanionApp.exe" in app_path_str:
         logger.warning("Chưa cấu hình 'my_app_path' trong config.json, bỏ qua bước mở tool riêng.")
         return None
 
@@ -513,12 +651,12 @@ def launch_my_app(cfg: dict, logger: logging.Logger) -> int | None:
     if app_path.suffix.lower() == ".py":
         proc = subprocess.Popen([sys.executable, str(app_path), *args], cwd=cwd)
         return proc.pid
-    if app_path.suffix.lower() in (".exe", ".bat", ".cmd"):
+    if app_path.suffix.lower() in (".exe", ".bat", ".cmd", ".sh"):
         proc = subprocess.Popen([str(app_path), *args], cwd=cwd)
         return proc.pid
 
-    # Other file types (.ahk, shortcuts, etc.)
-    os.startfile(str(app_path))
+    # Other file types (.app, .ahk, shortcuts, etc.)
+    open_path(app_path)
     return None
 
 
@@ -543,27 +681,32 @@ def capture_evidence(
         try:
             from PIL import ImageGrab
             set_keep_awake(True)
-            user32.mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0)
+            wake_compositor()
             time.sleep(0.1)
-            img = ImageGrab.grab(all_screens=False)
+            img = ImageGrab.grab(all_screens=False) if (IS_WINDOWS or IS_MACOS) else ImageGrab.grab()
             img.save(str(png_path), format="PNG")
             img.close()
         except Exception:
-            ps_cmd = (
-                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
-                "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
-                "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
-                "$g = [System.Drawing.Graphics]::FromImage($bmp); "
-                "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
-                f"$bmp.Save('{str(png_path)}', [System.Drawing.Imaging.ImageFormat]::Png); "
-                "$g.Dispose(); $bmp.Dispose()"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            if IS_WINDOWS:
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                    "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+                    "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+                    "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                    "$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); "
+                    f"$bmp.Save('{str(png_path)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+                    "$g.Dispose(); $bmp.Dispose()"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=SUBPROCESS_FLAGS,
+                )
+            elif IS_MACOS and shutil.which("screencapture"):
+                subprocess.run(["screencapture", "-x", str(png_path)], capture_output=True, timeout=5)
+            elif IS_LINUX and shutil.which("gnome-screenshot"):
+                subprocess.run(["gnome-screenshot", "-f", str(png_path)], capture_output=True, timeout=5)
         logger.info(f"Đã lưu ảnh hiện trường tại: {png_path}")
         # Auto-cleanup old captures to prevent disk bloat (keep newest 30 pairs)
         all_pngs = sorted(CAPTURES_DIR.glob("*_screen.png"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -648,7 +791,8 @@ def recover(
     error_pids: set[int] = set()
     for hwnd, pid, title in error_windows:
         logger.info(f"Đang đóng hộp thoại lỗi: '{title}' (PID={pid})")
-        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        if IS_WINDOWS and user32 is not None:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         if pid and pid != os.getpid():
             error_pids.add(pid)
 
@@ -692,6 +836,8 @@ def recover(
 
 def get_exe_file_version(exe_path: str) -> str | None:
     """Read full StringFileInfo FileVersion (e.g. '0.749.0.7491426') from a Windows .exe."""
+    if not IS_WINDOWS:
+        return None
     try:
         path = Path(exe_path)
         if not path.exists():
@@ -799,6 +945,8 @@ def is_roblox_only(cfg: dict) -> bool:
 
 
 def get_foreground_pid() -> int:
+    if not IS_WINDOWS or user32 is None or wintypes is None:
+        return 0
     fg_hwnd = user32.GetForegroundWindow()
     if not fg_hwnd:
         return 0
