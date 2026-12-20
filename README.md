@@ -100,6 +100,28 @@ Several subtle Windows and Discord edge cases surfaced during multi-day testing 
 
 ---
 
+## Optional Auto-Crash Relay (Zero Exposed Secrets)
+
+Never embed a raw Discord Webhook URL in public source code. To receive automatic plain-text crash reports in a private Discord channel, deploy a free 15-line **Cloudflare Worker** holding `env.DISCORD_WEBHOOK` as a Worker Secret, then set its `https://...workers.dev` URL in `reporter.py` (`DEFAULT_FEEDBACK_RELAY_URL`) or `config.json` (`feedback_relay_url`):
+
+```javascript
+export default {
+  async fetch(request, env) {
+    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+    const data = await request.json().catch(() => null);
+    if (!data || typeof data.content !== "string") return new Response("Bad Request", { status: 400 });
+    await fetch(env.DISCORD_WEBHOOK, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: data.content.slice(0, 1950), allowed_mentions: { parse: [] } }),
+    });
+    return new Response("OK", { status: 200 });
+  },
+};
+```
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).

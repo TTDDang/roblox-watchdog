@@ -119,6 +119,8 @@ class WatchdogGUI:
         self.local_app_version = app_updater.get_local_version_info()["version"]
         self._notified_remote_ver = ""
         self._update_busy = False
+        self._crash_tracker = reporter.AutoCrashTracker(cooldown_sec=300)
+        self._latest_crash_report: dict | None = None
         self._layout_state: tuple[int, int, int] | None = None
         self._resize_after_id: str | None = None
         self._kpi_cards: list[ctk.CTkFrame] = []
@@ -149,7 +151,9 @@ class WatchdogGUI:
         self._poll_logs()
         self._tick_ui()
         self._start_singleton_listener()
+        self._install_crash_hooks()
         self._maybe_autostart_bot()
+        self.root.after(1800, self._check_pending_crash)
         self.root.after(2500, lambda: self._check_app_update(silent=True))
         self._schedule_periodic_update_check()
         if self.auto_start_var.get():
@@ -406,7 +410,8 @@ class WatchdogGUI:
         self.main_area.grid(row=0, column=1, sticky="nsew", padx=18, pady=16)
         self.main_area.grid_columnconfigure(0, weight=1)
         self.main_area.grid_rowconfigure(0, weight=0)
-        self.main_area.grid_rowconfigure(1, weight=1)
+        self.main_area.grid_rowconfigure(1, weight=0)
+        self.main_area.grid_rowconfigure(2, weight=1)
 
         # App Update Notification Banner (shown only when remote version is newer)
         self.update_banner = ctk.CTkFrame(
@@ -445,6 +450,42 @@ class WatchdogGUI:
         )
         self.update_install_btn.pack(side="right", padx=(0, 4), pady=6)
 
+        # Auto-Detected Crash Banner (shown when Watchdog catches an internal error)
+        self.crash_banner = ctk.CTkFrame(
+            self.main_area, fg_color="#450a0a", border_color=RED, border_width=1, corner_radius=12
+        )
+        self.crash_banner_lbl = ctk.CTkLabel(
+            self.crash_banner,
+            text="",
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            text_color="#fecaca",
+            anchor="w",
+            justify="left",
+        )
+        self.crash_banner_lbl.pack(side="left", fill="x", expand=True, padx=(14, 10), pady=8)
+        ctk.CTkButton(
+            self.crash_banner,
+            text="✕",
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color="#7f1d1d",
+            text_color="#fca5a5",
+            command=self.crash_banner.grid_forget,
+        ).pack(side="right", padx=(4, 10), pady=6)
+        ctk.CTkButton(
+            self.crash_banner,
+            text=i18n.t("crash_btn_send", self.lang),
+            height=28,
+            corner_radius=8,
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            fg_color=AMBER,
+            hover_color=AMBER_HOVER,
+            text_color="#451a03",
+            command=self._open_detected_crash_report,
+        ).pack(side="right", padx=(0, 4), pady=6)
+
         self._build_dashboard_page()
         self._build_timer_page()
         self._build_settings_page()
@@ -453,7 +494,7 @@ class WatchdogGUI:
     def _select_page(self, key: str) -> None:
         for k, page in self.pages.items():
             if k == key:
-                page.grid(row=1, column=0, sticky="nsew")
+                page.grid(row=2, column=0, sticky="nsew")
                 self.nav_buttons[k].configure(fg_color=ACCENT, text_color="#ffffff", hover_color=ACCENT_HOVER)
             else:
                 page.grid_forget()
@@ -823,6 +864,8 @@ class WatchdogGUI:
         self.auto_start_var = tk.BooleanVar()
         self.start_minimized_var = tk.BooleanVar()
         self.win_startup_var = tk.BooleanVar()
+        self.auto_detect_errors_var = tk.BooleanVar(value=True)
+        self.auto_send_relay_var = tk.BooleanVar(value=False)
 
         switches = [
             (i18n.t("sw_roblox_only", self.lang), self.roblox_only_var),
@@ -835,6 +878,8 @@ class WatchdogGUI:
             ("Tự chạy giám sát khi mở app", self.auto_start_var),
             ("Khởi động ẩn xuống Khay hệ thống", self.start_minimized_var),
             ("Tự khởi động cùng Windows (không UAC)", self.win_startup_var),
+            (i18n.t("sw_auto_detect_errors", self.lang), self.auto_detect_errors_var),
+            (i18n.t("sw_auto_send_relay", self.lang), self.auto_send_relay_var),
         ]
         for text, var in switches:
             sw = ctk.CTkSwitch(
@@ -1027,6 +1072,7 @@ class WatchdogGUI:
         try:
             self.guide_lbl.configure(wraplength=max(260, w - 310))
             self.update_banner_lbl.configure(wraplength=max(180, w - 500))
+            self.crash_banner_lbl.configure(wraplength=max(180, w - 470))
         except Exception:
             pass
 
@@ -1162,6 +1208,8 @@ class WatchdogGUI:
         self.auto_start_var.set(bool(cfg.get("auto_start_watchdog", False)))
         self.start_minimized_var.set(bool(cfg.get("start_minimized", False)))
         self.win_startup_var.set(self._is_win_startup_enabled())
+        self.auto_detect_errors_var.set(bool(cfg.get("auto_detect_errors", True)))
+        self.auto_send_relay_var.set(bool(cfg.get("auto_send_crash_relay", False)))
         self.webhook_var.set(cfg.get("discord_webhook_url", ""))
         self.bot_token_var.set(cfg.get("discord_bot_token", ""))
         self.gemini_key_var.set(cfg.get("gemini_api_key", ""))
@@ -1518,6 +1566,8 @@ class WatchdogGUI:
             cfg["webhook_attach_error_image"] = self.webhook_img_var.get()
             cfg["auto_start_watchdog"] = self.auto_start_var.get()
             cfg["start_minimized"] = self.start_minimized_var.get()
+            cfg["auto_detect_errors"] = self.auto_detect_errors_var.get()
+            cfg["auto_send_crash_relay"] = self.auto_send_relay_var.get()
             self._set_win_startup(self.win_startup_var.get())
             cfg["discord_webhook_url"] = self.webhook_var.get().strip()
             cfg["discord_bot_token"] = self.bot_token_var.get().strip()
@@ -2261,7 +2311,7 @@ class WatchdogGUI:
             command=dlg.destroy,
         ).pack(side="right", padx=(0, 8))
 
-    def _open_report_dialog(self) -> None:
+    def _open_report_dialog(self, prefill_pair: tuple[str, str] | None = None) -> None:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title(i18n.t("rep_title", self.lang))
         dlg.geometry("580x540")
@@ -2290,17 +2340,17 @@ class WatchdogGUI:
 
         top_row = ctk.CTkFrame(dlg, fg_color="transparent")
         top_row.pack(fill="x", padx=18, pady=(0, 8))
-        cat_var = tk.StringVar(value="Bug")
+        cat_var = tk.StringVar(value="Auto-Crash" if prefill_pair else "Bug")
         ctk.CTkComboBox(
             top_row,
             variable=cat_var,
-            values=["Bug", "Feature Request", "Setup / Launcher", "Question"],
+            values=["Bug", "Auto-Crash", "Feature Request", "Setup / Launcher", "Question"],
             width=140,
             fg_color=INPUT_BG,
             border_color=BORDER,
             button_color=ACCENT,
         ).pack(side="left", padx=(0, 8))
-        title_var = tk.StringVar()
+        title_var = tk.StringVar(value=prefill_pair[0] if prefill_pair else "")
         title_entry = ctk.CTkEntry(
             top_row,
             textvariable=title_var,
@@ -2316,6 +2366,8 @@ class WatchdogGUI:
             dlg, height=96, fg_color=INPUT_BG, border_color=BORDER, border_width=1, corner_radius=8, wrap="word"
         )
         desc_box.pack(fill="x", padx=18, pady=(0, 8))
+        if prefill_pair:
+            desc_box.insert("1.0", "Lỗi được phát hiện tự động bởi Watchdog (chi tiết bên dưới).")
 
         inc_logs_var = tk.BooleanVar(value=True)
         chk_row = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -2342,6 +2394,13 @@ class WatchdogGUI:
         preview_box.pack(fill="both", expand=True, padx=18, pady=(0, 10))
 
         def _build_safe_pair() -> tuple[str, str]:
+            if prefill_pair and not desc_box.get("1.0", "end-1c").strip():
+                return prefill_pair
+            if prefill_pair:
+                extra = reporter.sanitize_untrusted_text(desc_box.get("1.0", "end-1c"), max_len=400, allow_newlines=True)
+                if extra and extra != "Lỗi được phát hiện tự động bởi Watchdog (chi tiết bên dưới).":
+                    return title_var.get()[: reporter.MAX_TITLE_LEN], f"{extra}\n\n{prefill_pair[1]}"[: reporter.MAX_REPORT_CHARS]
+                return prefill_pair
             return reporter.build_sanitized_report(
                 category=cat_var.get(),
                 title=title_var.get(),
@@ -2411,7 +2470,7 @@ class WatchdogGUI:
             command=_copy_report,
         ).pack(side="left", padx=(8, 0))
 
-        relay_url = (watchdog.load_config().get("feedback_relay_url") or "").strip()
+        relay_url = reporter.get_effective_relay_url()
         if reporter.is_valid_https_relay_url(relay_url):
             direct_btn = ctk.CTkButton(
                 btn_row,
@@ -2457,6 +2516,114 @@ class WatchdogGUI:
             hover_color=BORDER,
             command=dlg.destroy,
         ).pack(side="right")
+
+    # ── AUTO ERROR / CRASH DETECTION HOOKS ───────────────────────
+    def _install_crash_hooks(self) -> None:
+        self._orig_sys_excepthook = sys.excepthook
+        self._orig_threading_excepthook = getattr(threading, "excepthook", None)
+
+        def _sys_hook(exc_type, exc_val, tb_obj):
+            self._on_unexpected_exception("main_thread", exc_type, exc_val, tb_obj)
+            if self._orig_sys_excepthook:
+                try:
+                    self._orig_sys_excepthook(exc_type, exc_val, tb_obj)
+                except Exception:
+                    pass
+
+        def _thread_hook(args):
+            self._on_unexpected_exception(f"thread:{getattr(args.thread, 'name', 'bg')}", args.exc_type, args.exc_value, args.exc_traceback)
+            if self._orig_threading_excepthook:
+                try:
+                    self._orig_threading_excepthook(args)
+                except Exception:
+                    pass
+
+        def _tk_callback_hook(exc_type, exc_val, tb_obj):
+            self._on_unexpected_exception("ui_callback", exc_type, exc_val, tb_obj)
+
+        sys.excepthook = _sys_hook
+        if hasattr(threading, "excepthook"):
+            threading.excepthook = _thread_hook
+        self.root.report_callback_exception = _tk_callback_hook
+
+    def _on_unexpected_exception(self, source: str, exc_type, exc_val, tb_obj) -> None:
+        if self._closing or exc_type in (KeyboardInterrupt, SystemExit):
+            return
+        try:
+            title, body, fp = reporter.build_exception_report(source, exc_type, exc_val, tb_obj)
+        except Exception:
+            return
+        if not self._crash_tracker.should_report(fp):
+            return
+
+        try:
+            logging.getLogger("watchdog").error(f"🐛 Tự phát hiện ngoại lệ ({source}): {exc_type.__name__}: {exc_val}")
+        except Exception:
+            pass
+
+        if not self.auto_detect_errors_var.get():
+            return
+
+        summary = reporter.sanitize_untrusted_text(f"{getattr(exc_type, '__name__', 'Error')}: {exc_val}", 80, False)
+        crash_info = {"title": title, "body": body, "fingerprint": fp, "summary": summary}
+
+        try:
+            self.root.after(0, self._show_detected_crash_banner, crash_info)
+        except Exception:
+            reporter.save_pending_crash(title, body, fp)
+
+        relay_url = reporter.get_effective_relay_url()
+        if relay_url and self.auto_send_relay_var.get():
+            def _auto_send():
+                ok, msg = reporter.submit_relay_report(relay_url, title, body)
+                if ok:
+                    try:
+                        logging.getLogger("watchdog").info("📨 Đã tự động gửi báo cáo lỗi đã làm sạch về Relay.")
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        logging.getLogger("watchdog").warning(f"Relay từ chối/chưa gửi tự động: {msg}")
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_auto_send, daemon=True).start()
+
+    def _show_detected_crash_banner(self, crash_info: dict) -> None:
+        if self._closing:
+            return
+        self._latest_crash_report = crash_info
+        msg = i18n.t("crash_banner_text", self.lang, summary=crash_info.get("summary", "Error"))
+        self.crash_banner_lbl.configure(text=msg)
+        self.crash_banner.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+    def _check_pending_crash(self) -> None:
+        if self._closing or not self.auto_detect_errors_var.get():
+            return
+        pending = reporter.pop_pending_crash()
+        if not pending:
+            return
+        summary = reporter.sanitize_untrusted_text(pending.get("title", "Startup Crash"), 80, False)
+        crash_info = {
+            "title": pending["title"],
+            "body": pending["body"],
+            "fingerprint": pending.get("fingerprint", ""),
+            "summary": summary,
+        }
+        self._show_detected_crash_banner(crash_info)
+        relay_url = reporter.get_effective_relay_url()
+        if relay_url and self.auto_send_relay_var.get():
+            threading.Thread(
+                target=reporter.submit_relay_report,
+                args=(relay_url, pending["title"], pending["body"]),
+                daemon=True,
+            ).start()
+
+    def _open_detected_crash_report(self) -> None:
+        if not self._latest_crash_report:
+            self._open_report_dialog()
+            return
+        self._open_report_dialog(prefill_pair=(self._latest_crash_report["title"], self._latest_crash_report["body"]))
 
     def _poll_logs(self) -> None:
         if self._closing:
@@ -2509,6 +2676,8 @@ def main() -> None:
         crash_file = watchdog.BASE_DIR / "watchdog_crash.log"
         try:
             crash_file.write_text(err_txt, encoding="utf-8")
+            t_str, b_str, fp = reporter.build_exception_report("main_startup", type(exc), exc, exc.__traceback__, err_txt)
+            reporter.save_pending_crash(t_str, b_str, fp)
         except Exception:
             pass
         try:

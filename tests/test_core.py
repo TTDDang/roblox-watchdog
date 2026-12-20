@@ -332,5 +332,38 @@ class TestSingleInstanceAndStartup(unittest.TestCase):
         self.assertIn("--minimized", cmd_min)
 
 
+class TestAutoCrashDetection(unittest.TestCase):
+    def test_build_exception_report_sanitizes_and_fingerprints(self):
+        fake_tb = 'Traceback (most recent call last):\n  File "C:\\Users\\Alice\\app\\gui.py", line 42, in run\nValueError: bad token ' + "AIza" + "SyTest1234567890abcdefghijklmno"
+        title, body, fp = reporter.build_exception_report("ui_callback", ValueError, "boom", tb_text_override=fake_tb)
+        self.assertTrue(title.startswith("[Auto-Crash] ValueError:"))
+        self.assertIn("C:\\Users\\<USER>", body)
+        self.assertNotIn("Alice", body)
+        self.assertIn("[REDACTED-API-KEY]", body)
+        self.assertEqual(len(fp), 12)
+
+        # Identical top frame yields identical fingerprint
+        _, _, fp2 = reporter.build_exception_report("ui_callback", ValueError, "boom2", tb_text_override=fake_tb)
+        self.assertEqual(fp, fp2)
+
+    def test_crash_tracker_cooldown_and_pending_crash_roundtrip(self):
+        tracker = reporter.AutoCrashTracker(cooldown_sec=300)
+        self.assertTrue(tracker.should_report("abc123def456"))
+        self.assertFalse(tracker.should_report("abc123def456"))
+        self.assertTrue(tracker.should_report("zzz999888777"))
+
+        orig_path = reporter.PENDING_CRASH_PATH
+        with tempfile.TemporaryDirectory() as tmp:
+            reporter.PENDING_CRASH_PATH = Path(tmp) / "pending.json"
+            try:
+                reporter.save_pending_crash("[Auto-Crash] Test", "Safe body", "fp1234")
+                popped = reporter.pop_pending_crash()
+                self.assertIsNotNone(popped)
+                self.assertEqual(popped["fingerprint"], "fp1234")
+                self.assertIsNone(reporter.pop_pending_crash())
+            finally:
+                reporter.PENDING_CRASH_PATH = orig_path
+
+
 if __name__ == "__main__":
     unittest.main()

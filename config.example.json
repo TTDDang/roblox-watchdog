@@ -49,5 +49,7 @@
   "discord_channel_id": "",
   "discord_owner_id": "",
   "discord_panel_message_id": "",
-  "feedback_relay_url": ""
+  "feedback_relay_url": "",
+  "auto_detect_errors": true,
+  "auto_send_crash_relay": false
 }

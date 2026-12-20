@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,7 @@ import platform
 import re
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +16,11 @@ import app_updater
 import watchdog
 
 GITHUB_ISSUES_NEW_URL = f"https://github.com/{app_updater.GITHUB_OWNER}/{app_updater.GITHUB_REPO}/issues/new"
+PENDING_CRASH_PATH = watchdog.BASE_DIR / "pending_crash_report.json"
+
+# Author can optionally set a public HTTPS Cloudflare Worker relay URL here later
+# (NEVER put a raw Discord webhook or bot token in public source code!)
+DEFAULT_FEEDBACK_RELAY_URL = ""
 
 # Strict limits so payloads cannot exhaust memory, terminal buffers, or URL limits
 MAX_TITLE_LEN = 120
@@ -260,3 +267,102 @@ def submit_relay_report(relay_url: str, title: str, body: str) -> tuple[bool, st
         return False, f"HTTP Error {exc.code}"
     except Exception as exc:
         return False, str(exc)
+
+
+def get_effective_relay_url(cfg: dict | None = None) -> str:
+    """Return configured HTTPS relay URL (or author's public relay URL if set)."""
+    if cfg is None:
+        try:
+            cfg = watchdog.load_config()
+        except Exception:
+            cfg = {}
+    url = (cfg.get("feedback_relay_url") or DEFAULT_FEEDBACK_RELAY_URL or "").strip()
+    return url if is_valid_https_relay_url(url) else ""
+
+
+def compute_error_fingerprint(exc_type_name: str, tb_text: str) -> str:
+    """Generate a short deterministic hash for deduplicating identical crashes."""
+    lines = [ln.strip() for ln in (tb_text or "").splitlines() if "File " in ln]
+    top_frame = lines[-1] if lines else ""
+    top_frame = redact_sensitive_info(top_frame)
+    sig = f"{exc_type_name}|{top_frame}"
+    return hashlib.sha256(sig.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+def build_exception_report(
+    source: str,
+    exc_type: type[BaseException] | str,
+    exc_value: BaseException | str,
+    tb_obj=None,
+    tb_text_override: str = "",
+) -> tuple[str, str, str]:
+    """Convert an unexpected Python exception/traceback into a sanitized (title, body, fingerprint)."""
+    type_name = exc_type if isinstance(exc_type, str) else getattr(exc_type, "__name__", "Error")
+    raw_tb = tb_text_override or "".join(
+        traceback.format_exception(
+            exc_type if not isinstance(exc_type, str) else Exception,
+            exc_value if isinstance(exc_value, BaseException) else Exception(str(exc_value)),
+            tb_obj,
+        )
+    )
+    fp = compute_error_fingerprint(type_name, raw_tb)
+    sanitized_tb = sanitize_untrusted_text(raw_tb, max_len=1100, allow_newlines=True)
+    desc = (
+        f"Watchdog auto-detected an unhandled `{sanitize_untrusted_text(type_name, 60, False)}` "
+        f"in `{sanitize_untrusted_text(source, 40, False)}` (`#{fp}`):\n\n"
+        f"```text\n{sanitized_tb}\n```"
+    )
+    title, body = build_sanitized_report(
+        category="Auto-Crash",
+        title=f"{type_name}: {sanitize_untrusted_text(str(exc_value), 70, False)}",
+        description=desc,
+        include_logs=True,
+    )
+    return title, body, fp
+
+
+def save_pending_crash(title: str, body: str, fingerprint: str) -> None:
+    """Persist a sanitized crash report so the next launch can notify/send after a fatal crash."""
+    try:
+        payload = {
+            "title": sanitize_untrusted_text(title, MAX_TITLE_LEN, False),
+            "body": sanitize_untrusted_text(body, MAX_REPORT_CHARS, True),
+            "fingerprint": str(fingerprint)[:16],
+            "ts": int(time.time()),
+        }
+        PENDING_CRASH_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def pop_pending_crash() -> dict | None:
+    """Read and clear any sanitized crash report saved from a previous fatal exit."""
+    if not PENDING_CRASH_PATH.exists():
+        return None
+    try:
+        data = json.loads(PENDING_CRASH_PATH.read_text(encoding="utf-8"))
+        PENDING_CRASH_PATH.unlink(missing_ok=True)
+        if isinstance(data, dict) and data.get("title") and data.get("body"):
+            return data
+    except Exception:
+        try:
+            PENDING_CRASH_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return None
+
+
+class AutoCrashTracker:
+    """Thread-safe deduplication & cooldown tracker so identical exceptions don't spam."""
+
+    def __init__(self, cooldown_sec: int = 300) -> None:
+        self.cooldown_sec = max(30, cooldown_sec)
+        self._seen: dict[str, float] = {}
+
+    def should_report(self, fingerprint: str) -> bool:
+        now = time.time()
+        last = self._seen.get(fingerprint)
+        if last is not None and (now - last) < self.cooldown_sec:
+            return False
+        self._seen[fingerprint] = now
+        return True

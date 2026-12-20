@@ -113,6 +113,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rep_btn_github": "🌐 Gửi qua GitHub Issue",
         "rep_btn_copy": "📋 Copy báo cáo an toàn",
         "rep_btn_direct": "📨 Gửi trực tiếp",
+        "crash_banner_text": "🚨 Watchdog tự phát hiện lỗi: {summary}. Bấm để xem & gửi báo cáo đã làm sạch về tác giả.",
+        "crash_btn_send": "🛠️ Xem & Gửi báo lỗi",
+        "sw_auto_detect_errors": "Tự phát hiện lỗi Watchdog & gợi ý báo cáo",
+        "sw_auto_send_relay": "Tự động gửi lỗi đã làm sạch qua Relay (nếu có)",
     },
     "en": {
         "app_subtitle": "Process Guard & Remote PC",
@@ -214,6 +218,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rep_btn_github": "🌐 Open GitHub Issue",
         "rep_btn_copy": "📋 Copy Safe Report",
         "rep_btn_direct": "📨 Send Direct",
+        "crash_banner_text": "🚨 Watchdog caught an internal error: {summary}. Review & send sanitized report to developer.",
+        "crash_btn_send": "🛠️ Review & Report",
+        "sw_auto_detect_errors": "Auto-detect Watchdog errors & prompt report",
+        "sw_auto_send_relay": "Auto-send sanitized crash via Relay (if set)",
     },
     "zh": {
         "app_subtitle": "进程监控与远程控制",
@@ -315,6 +323,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rep_btn_github": "🌐 通过 GitHub Issue 提交",
         "rep_btn_copy": "📋 复制安全报告",
         "rep_btn_direct": "📨 直接发送",
+        "crash_banner_text": "🚨 Watchdog 检测到内部异常: {summary}。点击查看并发送脱敏错误报告。",
+        "crash_btn_send": "🛠️ 查看并发送",
+        "sw_auto_detect_errors": "自动检测 Watchdog 异常并提示反馈",
+        "sw_auto_send_relay": "通过 Relay 自动发送脱敏崩溃报告（如已配置）",
     },
     "es": {
         "app_subtitle": "Monitor y Control Remoto",
@@ -416,6 +428,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rep_btn_github": "🌐 Abrir GitHub Issue",
         "rep_btn_copy": "📋 Copiar reporte",
         "rep_btn_direct": "📨 Enviar directo",
+        "crash_banner_text": "🚨 Watchdog detectó un error interno: {summary}. Pulsa para revisar y enviar.",
+        "crash_btn_send": "🛠️ Revisar y enviar",
+        "sw_auto_detect_errors": "Detectar errores de Watchdog automáticamente",
+        "sw_auto_send_relay": "Enviar fallos sanitizados por Relay (si existe)",
     },
     "pt": {
         "app_subtitle": "Monitor e Controle Remoto",
@@ -517,6 +533,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "rep_btn_github": "🌐 Abrir GitHub Issue",
         "rep_btn_copy": "📋 Copiar relatório",
         "rep_btn_direct": "📨 Enviar direto",
+        "crash_banner_text": "🚨 Watchdog detectou um erro interno: {summary}. Clique para revisar e enviar.",
+        "crash_btn_send": "🛠️ Revisar e enviar",
+        "sw_auto_detect_errors": "Detectar erros do Watchdog automaticamente",
+        "sw_auto_send_relay": "Enviar falhas sanitizadas via Relay (se houver)",
     },
 }
 

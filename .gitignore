@@ -9,6 +9,7 @@ config.json
 
 # Runtime logs & captured media
 *.log
+pending_crash_report.json
 captures/
 *.png
 *.jpg
