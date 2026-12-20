@@ -1,5 +1,5 @@
 {
-  "version": "1.2.6",
-  "notes": "Auto-detect unhandled Watchdog crashes & runtime errors with sanitized reporting",
+  "version": "1.2.7",
+  "notes": "Fix disabling Windows startup when old Admin Task Scheduler entry blocks with Access Denied",
   "updated_at": "2026-12-20"
 }

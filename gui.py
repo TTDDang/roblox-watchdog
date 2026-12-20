@@ -868,23 +868,23 @@ class WatchdogGUI:
         self.auto_send_relay_var = tk.BooleanVar(value=False)
 
         switches = [
-            (i18n.t("sw_roblox_only", self.lang), self.roblox_only_var),
-            ("Tự đóng popup Roblox VN", self.close_vn_var),
-            ("Tự bấm Attach", self.auto_attach_var),
-            ("Quét log mất kết nối", self.check_log_var),
-            ("Tự tắt khi Roblox Update", self.check_update_var),
-            ("Chờ có mạng trước khi Rejoin", self.wait_network_var),
-            ("Gửi kèm ảnh lỗi qua Webhook", self.webhook_img_var),
-            ("Tự chạy giám sát khi mở app", self.auto_start_var),
-            ("Khởi động ẩn xuống Khay hệ thống", self.start_minimized_var),
-            ("Tự khởi động cùng Windows (không UAC)", self.win_startup_var),
-            (i18n.t("sw_auto_detect_errors", self.lang), self.auto_detect_errors_var),
-            (i18n.t("sw_auto_send_relay", self.lang), self.auto_send_relay_var),
+            (i18n.t("sw_roblox_only", self.lang), self.roblox_only_var, None),
+            ("Tự đóng popup Roblox VN", self.close_vn_var, None),
+            ("Tự bấm Attach", self.auto_attach_var, None),
+            ("Quét log mất kết nối", self.check_log_var, None),
+            ("Tự tắt khi Roblox Update", self.check_update_var, None),
+            ("Chờ có mạng trước khi Rejoin", self.wait_network_var, None),
+            ("Gửi kèm ảnh lỗi qua Webhook", self.webhook_img_var, None),
+            ("Tự chạy giám sát khi mở app", self.auto_start_var, self._on_auto_start_toggle),
+            ("Khởi động ẩn xuống Khay hệ thống", self.start_minimized_var, self._on_start_minimized_toggle),
+            ("Tự khởi động cùng Windows", self.win_startup_var, self._on_win_startup_toggle),
+            (i18n.t("sw_auto_detect_errors", self.lang), self.auto_detect_errors_var, None),
+            (i18n.t("sw_auto_send_relay", self.lang), self.auto_send_relay_var, None),
         ]
-        for text, var in switches:
+        for text, var, cmd in switches:
             sw = ctk.CTkSwitch(
                 self.sw_grid, text=text, variable=var, font=ctk.CTkFont("Segoe UI", 12),
-                progress_color=ACCENT,
+                progress_color=ACCENT, command=cmd,
             )
             self._switch_widgets.append(sw)
 
@@ -1568,7 +1568,9 @@ class WatchdogGUI:
             cfg["start_minimized"] = self.start_minimized_var.get()
             cfg["auto_detect_errors"] = self.auto_detect_errors_var.get()
             cfg["auto_send_crash_relay"] = self.auto_send_relay_var.get()
-            self._set_win_startup(self.win_startup_var.get())
+            ok_startup = self._set_win_startup(self.win_startup_var.get(), prompt_uac_on_delete=True)
+            if not ok_startup and not self.win_startup_var.get():
+                self.win_startup_var.set(self._is_win_startup_enabled())
             cfg["discord_webhook_url"] = self.webhook_var.get().strip()
             cfg["discord_bot_token"] = self.bot_token_var.get().strip()
             cfg["gemini_api_key"] = self.gemini_key_var.get().strip()
@@ -1644,7 +1646,97 @@ class WatchdogGUI:
             return res.returncode == 0
         return self._startup_entry_path().exists()
 
-    def _set_win_startup(self, enable: bool) -> None:
+    @staticmethod
+    def _clear_windows_startup_folder_shortcuts() -> None:
+        if not watchdog.IS_WINDOWS:
+            return
+        appdata = os.environ.get("APPDATA", "")
+        if not appdata:
+            return
+        startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        if not startup_dir.is_dir():
+            return
+        for item in startup_dir.iterdir():
+            if "robloxwatchdog" in item.name.lower() or "start_watchdog" in item.name.lower():
+                try:
+                    item.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def _delete_win_startup_task(self, task_name: str = "RobloxWatchdog", prompt_uac: bool = True) -> bool:
+        """Delete scheduled task cleanly, requesting UAC elevation if needed."""
+        q = subprocess.run(
+            ["schtasks", "/Query", "/TN", task_name],
+            capture_output=True,
+            creationflags=watchdog.SUBPROCESS_FLAGS,
+        )
+        if q.returncode != 0:
+            return True
+
+        res = subprocess.run(
+            ["schtasks", "/Delete", "/TN", task_name, "/F"],
+            capture_output=True,
+            text=True,
+            creationflags=watchdog.SUBPROCESS_FLAGS,
+        )
+        if res.returncode == 0:
+            return True
+
+        if prompt_uac and watchdog.IS_WINDOWS:
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    "cmd.exe",
+                    f'/c schtasks /End /TN "{task_name}" >nul 2>&1 & schtasks /Delete /TN "{task_name}" /F',
+                    None,
+                    0,
+                )
+                if rc > 32:
+                    deadline = time.time() + 4.0
+                    while time.time() < deadline:
+                        chk = subprocess.run(
+                            ["schtasks", "/Query", "/TN", task_name],
+                            capture_output=True,
+                            creationflags=watchdog.SUBPROCESS_FLAGS,
+                        )
+                        if chk.returncode != 0:
+                            return True
+                        time.sleep(0.25)
+            except Exception:
+                pass
+        return False
+
+    def _on_auto_start_toggle(self) -> None:
+        try:
+            cfg = watchdog.load_config()
+            val = bool(self.auto_start_var.get())
+            cfg["auto_start_watchdog"] = val
+            watchdog.save_config(cfg)
+            logging.getLogger("watchdog").info(
+                f"💾 Tự chạy giám sát khi mở app: {'BẬT' if val else 'TẮT'}."
+            )
+        except Exception as exc:
+            logging.getLogger("watchdog").warning(f"Không lưu được auto_start_watchdog: {exc}")
+
+    def _on_start_minimized_toggle(self) -> None:
+        try:
+            cfg = watchdog.load_config()
+            val = bool(self.start_minimized_var.get())
+            cfg["start_minimized"] = val
+            watchdog.save_config(cfg)
+            if self.win_startup_var.get():
+                self._set_win_startup(True)
+        except Exception as exc:
+            logging.getLogger("watchdog").warning(f"Không lưu được start_minimized: {exc}")
+
+    def _on_win_startup_toggle(self) -> None:
+        want = bool(self.win_startup_var.get())
+        ok = self._set_win_startup(want, prompt_uac_on_delete=True)
+        if not ok and not want:
+            self.win_startup_var.set(self._is_win_startup_enabled())
+
+    def _set_win_startup(self, enable: bool, prompt_uac_on_delete: bool = False) -> bool:
         logger = logging.getLogger("watchdog")
         gui_script = Path(__file__).resolve()
         if watchdog.IS_WINDOWS:
@@ -1691,31 +1783,36 @@ class WatchdogGUI:
                         if res.returncode == 0:
                             task_created = True
                             self._set_hkcu_run(None)  # Avoid double-launch on logon
+                            self._clear_windows_startup_folder_shortcuts()
                             logger.info("⚡ Đã bật tự khởi động cùng Windows (Task Scheduler Admin, chạy cả khi dùng pin).")
                     finally:
                         if tmp_xml:
                             Path(tmp_xml).unlink(missing_ok=True)
 
                 if not task_created:
-                    # Non-admin fallback: HKCU Run works reliably on Windows 10/11 without UAC errors
-                    subprocess.run(
-                        ["schtasks", "/Delete", "/TN", task_name, "/F"],
-                        capture_output=True,
-                        creationflags=watchdog.SUBPROCESS_FLAGS,
-                    )
+                    self._delete_win_startup_task(task_name, prompt_uac=False)
                     self._set_hkcu_run(full_cmd)
                     logger.info("⚡ Đã bật tự khởi động cùng Windows (Registry Startup HKCU).")
-            else:
-                was_enabled = self._is_win_startup_enabled()
-                self._set_hkcu_run(None)
-                subprocess.run(
-                    ["schtasks", "/Delete", "/TN", task_name, "/F"],
-                    capture_output=True,
-                    creationflags=watchdog.SUBPROCESS_FLAGS,
+                return True
+
+            was_enabled = self._is_win_startup_enabled()
+            self._set_hkcu_run(None)
+            self._clear_windows_startup_folder_shortcuts()
+            task_deleted = self._delete_win_startup_task(task_name, prompt_uac=prompt_uac_on_delete)
+            still_enabled = self._is_win_startup_enabled()
+            if still_enabled or not task_deleted:
+                msg = (
+                    "Không thể xóa Task Scheduler 'RobloxWatchdog' cũ vì task đó được tạo với quyền Administrator.\n\n"
+                    "Hãy đồng ý hộp thoại UAC khi tắt, hoặc chạy CMD/PowerShell Admin lệnh:\n"
+                    "schtasks /Delete /TN RobloxWatchdog /F"
                 )
-                if was_enabled:
-                    logger.info("Đã tắt tự khởi động cùng Windows.")
-            return
+                logger.error(msg.replace("\n\n", " "))
+                if prompt_uac_on_delete:
+                    messagebox.showerror("Cần quyền Admin để tắt Startup", msg, parent=self.root)
+                return False
+            if was_enabled:
+                logger.info("✅ Đã tắt hoàn toàn tự khởi động cùng Windows.")
+            return True
 
         entry_path = self._startup_entry_path()
         if enable:
@@ -1948,10 +2045,10 @@ class WatchdogGUI:
             if self.stop_event and not self.stop_event.is_set():
                 self.stop_event.set()
                 logging.getLogger("watchdog").info("⏹️ Đã yêu cầu dừng Watchdog...")
-            self.toggle_btn.configure(text=i18n.t("btn_start", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.toggle_btn.configure(text="⏳ Đang dừng...", state="disabled", fg_color=INPUT_BG, hover_color=BORDER, text_color=MUTED)
             self.recover_btn.configure(state="disabled")
-            self.status_lbl.configure(text=i18n.t("status_stopped", self.lang), text_color=MUTED, fg_color=INPUT_BG)
             self.start_ts = None
+            self.root.after(150, self._wait_worker_stop)
             return
 
         self._save_ui_to_cfg()
@@ -1983,6 +2080,22 @@ class WatchdogGUI:
             daemon=True,
         )
         self.worker_thread.start()
+
+    def _wait_worker_stop(self) -> None:
+        if self._closing:
+            return
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.root.after(150, self._wait_worker_stop)
+            return
+        self.toggle_btn.configure(
+            text=i18n.t("btn_start", self.lang),
+            state="normal",
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            text_color="#052e16",
+        )
+        self.recover_btn.configure(state="disabled")
+        self.status_lbl.configure(text=i18n.t("status_stopped", self.lang), text_color=MUTED, fg_color=INPUT_BG)
 
     def _trigger_recover(self) -> None:
         if self.force_recover_event:

@@ -331,6 +331,26 @@ class TestSingleInstanceAndStartup(unittest.TestCase):
         self.assertNotIn("--minimized", cmd_vis)
         self.assertIn("--minimized", cmd_min)
 
+    def test_delete_win_startup_task_reports_denied_without_uac(self):
+        import types
+
+        orig_run = gui.subprocess.run
+        calls = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "/Query" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied.")
+
+        gui.subprocess.run = _fake_run
+        try:
+            ok = gui.WatchdogGUI._delete_win_startup_task(None, "RobloxWatchdog", prompt_uac=False)
+            self.assertFalse(ok)
+            self.assertTrue(any("/Delete" in c for c in calls))
+        finally:
+            gui.subprocess.run = orig_run
+
 
 class TestAutoCrashDetection(unittest.TestCase):
     def test_build_exception_report_sanitizes_and_fingerprints(self):
