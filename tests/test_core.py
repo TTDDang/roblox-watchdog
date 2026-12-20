@@ -300,5 +300,37 @@ class TestSafeReporter(unittest.TestCase):
         self.assertIn("hxxps%3A%2F%2Fevil.test", url)
 
 
+class TestSingleInstanceAndStartup(unittest.TestCase):
+    def test_singleton_lock_rejects_second_instance_and_signals_show(self):
+        import socket
+
+        # Find a free loopback test port first
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        test_port = probe.getsockname()[1]
+        probe.close()
+
+        lock1 = gui.acquire_singleton_lock(port=test_port, wait_sec=0.0)
+        self.assertIsNotNone(lock1)
+        try:
+            lock2 = gui.acquire_singleton_lock(port=test_port, wait_sec=0.0)
+            self.assertIsNone(lock2)
+            lock1.settimeout(1.0)
+            conn, _ = lock1.accept()
+            with conn:
+                msg = conn.recv(32)
+            self.assertEqual(msg, b"SHOW\n")
+        finally:
+            lock1.close()
+
+    def test_build_windows_startup_parts_respects_minimized(self):
+        pyw_a, script_a, cmd_vis = gui.WatchdogGUI._build_windows_startup_parts(minimized=False)
+        pyw_b, script_b, cmd_min = gui.WatchdogGUI._build_windows_startup_parts(minimized=True)
+        self.assertTrue(script_a.name == "gui.py" and script_a == script_b)
+        self.assertEqual(pyw_a, pyw_b)
+        self.assertNotIn("--minimized", cmd_vis)
+        self.assertIn("--minimized", cmd_min)
+
+
 if __name__ == "__main__":
     unittest.main()

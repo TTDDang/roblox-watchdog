@@ -1,5 +1,5 @@
 {
-  "version": "1.2.4",
-  "notes": "Allow selecting or creating new empty folders for Roblox install",
-  "updated_at": "2026-12-19"
+  "version": "1.2.5",
+  "notes": "Fix Win11 startup (HKCU fallback & battery support), single-instance lock, and clean close/stop",
+  "updated_at": "2026-12-20"
 }

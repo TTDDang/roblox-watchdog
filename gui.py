@@ -1,14 +1,21 @@
+import ctypes
 from datetime import datetime, timedelta
 import logging
 import os
 from pathlib import Path
 import queue
+import socket
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw
@@ -54,9 +61,46 @@ class QueueLogHandler(logging.Handler):
         self.log_queue.put((record.levelname, self.format(record)))
 
 
+SINGLETON_PORT = 47639
+
+
+def acquire_singleton_lock(port: int = SINGLETON_PORT, wait_sec: float = 0.0) -> socket.socket | None:
+    """Bind a localhost control socket to enforce single-instance GUI.
+
+    If already bound by a running Watchdog instance, sends 'SHOW' to wake the
+    existing window and returns None.
+    """
+    deadline = time.time() + max(0.0, wait_sec)
+    while True:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+            sock.listen(4)
+            return sock
+        except OSError:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if time.time() < deadline:
+                time.sleep(0.15)
+                continue
+            # Notify the existing instance to come to the foreground
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as client:
+                    client.sendall(b"SHOW\n")
+            except Exception:
+                pass
+            return None
+
+
 class WatchdogGUI:
-    def __init__(self, root: ctk.CTk) -> None:
+    def __init__(self, root: ctk.CTk, singleton_sock: socket.socket | None = None) -> None:
         self.root = root
+        self._singleton_sock = singleton_sock
+        self._closing = False
         self.stop_event: threading.Event | None = None
         self.force_recover_event: threading.Event | None = None
         self.worker_thread: threading.Thread | None = None
@@ -104,6 +148,7 @@ class WatchdogGUI:
 
         self._poll_logs()
         self._tick_ui()
+        self._start_singleton_listener()
         self._maybe_autostart_bot()
         self.root.after(2500, lambda: self._check_app_update(silent=True))
         self._schedule_periodic_update_check()
@@ -111,6 +156,42 @@ class WatchdogGUI:
             self.root.after(600, self._toggle_watchdog)
         if "--minimized" in sys.argv or self.start_minimized_var.get():
             self.root.after(250, self._hide_to_tray)
+
+    def _start_singleton_listener(self) -> None:
+        sock = self._singleton_sock
+        if sock is None:
+            return
+
+        def _accept_loop():
+            while not self._closing:
+                try:
+                    sock.settimeout(0.6)
+                    conn, _addr = sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    data = conn.recv(64)
+                    if b"SHOW" in data and not self._closing:
+                        self.root.after(0, self._show_from_tray)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_accept_loop, daemon=True).start()
+
+    def _release_singleton_lock(self) -> None:
+        if self._singleton_sock is not None:
+            try:
+                self._singleton_sock.close()
+            except Exception:
+                pass
+            self._singleton_sock = None
 
     # ── LAYOUT ───────────────────────────────────────────────────
     def _build_ui(self) -> None:
@@ -1450,6 +1531,52 @@ class WatchdogGUI:
             messagebox.showerror("Lỗi cấu hình", f"Không thể lưu cấu hình: {exc}")
 
     # ── OS STARTUP & SYSTEM TRAY ─────────────────────────────────
+    @staticmethod
+    def _is_win_admin() -> bool:
+        if not watchdog.IS_WINDOWS:
+            return False
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _build_windows_startup_parts(minimized: bool) -> tuple[Path, Path, str]:
+        venv_pyw = watchdog.BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        if venv_pyw.exists():
+            pythonw = venv_pyw
+        else:
+            cand = Path(sys.executable).with_name("pythonw.exe")
+            pythonw = cand if cand.exists() else Path(sys.executable)
+        gui_script = Path(__file__).resolve()
+        args = f'"{gui_script}" --minimized' if minimized else f'"{gui_script}"'
+        return pythonw, gui_script, f'"{pythonw}" {args}'
+
+    @staticmethod
+    def _set_hkcu_run(cmd: str | None) -> None:
+        if not watchdog.IS_WINDOWS or winreg is None:
+            return
+        run_subkey = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_subkey) as key:
+            if cmd:
+                winreg.SetValueEx(key, "RobloxWatchdog", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, "RobloxWatchdog")
+                except FileNotFoundError:
+                    pass
+
+    @staticmethod
+    def _has_hkcu_run() -> bool:
+        if not watchdog.IS_WINDOWS or winreg is None:
+            return False
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+                val, _ = winreg.QueryValueEx(key, "RobloxWatchdog")
+                return bool(str(val).strip())
+        except OSError:
+            return False
+
     def _startup_entry_path(self) -> Path:
         if watchdog.IS_MACOS:
             return Path.home() / "Library" / "LaunchAgents" / "com.ttddang.robloxwatchdog.plist"
@@ -1457,6 +1584,8 @@ class WatchdogGUI:
 
     def _is_win_startup_enabled(self) -> bool:
         if watchdog.IS_WINDOWS:
+            if self._has_hkcu_run():
+                return True
             res = subprocess.run(
                 ["schtasks", "/Query", "/TN", "RobloxWatchdog"],
                 capture_output=True,
@@ -1471,27 +1600,70 @@ class WatchdogGUI:
         if watchdog.IS_WINDOWS:
             task_name = "RobloxWatchdog"
             if enable:
-                pythonw = Path(sys.executable).with_name("pythonw.exe")
-                if not pythonw.exists():
-                    pythonw = Path(sys.executable)
-                tr = f'"{pythonw}" "{gui_script}" --minimized'
-                res = subprocess.run(
-                    ["schtasks", "/Create", "/TN", task_name, "/TR", tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"],
-                    capture_output=True,
-                    text=True,
-                    creationflags=watchdog.SUBPROCESS_FLAGS,
-                )
-                if res.returncode == 0:
-                    logger.info("⚡ Đã bật tự khởi động chạy nền cùng Windows (Task Scheduler).")
-                else:
-                    logger.warning(f"Không tạo được Task Scheduler: {res.stderr.strip()}")
-            else:
-                if self._is_win_startup_enabled():
+                pythonw, script_p, full_cmd = self._build_windows_startup_parts(self.start_minimized_var.get())
+                task_created = False
+                if self._is_win_admin():
+                    import tempfile
+                    from xml.sax.saxutils import escape as xml_escape
+
+                    args_xml = f'"{script_p}" --minimized' if self.start_minimized_var.get() else f'"{script_p}"'
+                    task_xml = (
+                        '<?xml version="1.0" encoding="UTF-16"?>\n'
+                        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+                        "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
+                        "  <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>"
+                        "<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
+                        "  <Settings>\n"
+                        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+                        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+                        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+                        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+                        "    <Enabled>true</Enabled>\n"
+                        "  </Settings>\n"
+                        "  <Actions Context=\"Author\"><Exec>\n"
+                        f"    <Command>{xml_escape(str(pythonw))}</Command>\n"
+                        f"    <Arguments>{xml_escape(args_xml)}</Arguments>\n"
+                        f"    <WorkingDirectory>{xml_escape(str(watchdog.BASE_DIR))}</WorkingDirectory>\n"
+                        "  </Exec></Actions>\n"
+                        "</Task>\n"
+                    )
+                    tmp_xml = None
+                    try:
+                        with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False, encoding="utf-16") as tf:
+                            tf.write(task_xml)
+                            tmp_xml = tf.name
+                        res = subprocess.run(
+                            ["schtasks", "/Create", "/TN", task_name, "/XML", tmp_xml, "/F"],
+                            capture_output=True,
+                            text=True,
+                            creationflags=watchdog.SUBPROCESS_FLAGS,
+                        )
+                        if res.returncode == 0:
+                            task_created = True
+                            self._set_hkcu_run(None)  # Avoid double-launch on logon
+                            logger.info("⚡ Đã bật tự khởi động cùng Windows (Task Scheduler Admin, chạy cả khi dùng pin).")
+                    finally:
+                        if tmp_xml:
+                            Path(tmp_xml).unlink(missing_ok=True)
+
+                if not task_created:
+                    # Non-admin fallback: HKCU Run works reliably on Windows 10/11 without UAC errors
                     subprocess.run(
                         ["schtasks", "/Delete", "/TN", task_name, "/F"],
                         capture_output=True,
                         creationflags=watchdog.SUBPROCESS_FLAGS,
                     )
+                    self._set_hkcu_run(full_cmd)
+                    logger.info("⚡ Đã bật tự khởi động cùng Windows (Registry Startup HKCU).")
+            else:
+                was_enabled = self._is_win_startup_enabled()
+                self._set_hkcu_run(None)
+                subprocess.run(
+                    ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                    capture_output=True,
+                    creationflags=watchdog.SUBPROCESS_FLAGS,
+                )
+                if was_enabled:
                     logger.info("Đã tắt tự khởi động cùng Windows.")
             return
 
@@ -1723,10 +1895,12 @@ class WatchdogGUI:
 
     def _toggle_watchdog(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
-            if self.stop_event:
+            if self.stop_event and not self.stop_event.is_set():
                 self.stop_event.set()
+                logging.getLogger("watchdog").info("⏹️ Đã yêu cầu dừng Watchdog...")
             self.toggle_btn.configure(text=i18n.t("btn_start", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
             self.recover_btn.configure(state="disabled")
+            self.status_lbl.configure(text=i18n.t("status_stopped", self.lang), text_color=MUTED, fg_color=INPUT_BG)
             self.start_ts = None
             return
 
@@ -1739,15 +1913,22 @@ class WatchdogGUI:
         self.toggle_btn.configure(text=i18n.t("btn_stop", self.lang), fg_color=RED, hover_color=RED_HOVER, text_color="#ffffff")
         self.recover_btn.configure(state="normal")
 
+        def _safe_after(fn, *args):
+            if not self._closing:
+                try:
+                    self.root.after(0, fn, *args)
+                except Exception:
+                    pass
+
         self.worker_thread = threading.Thread(
             target=watchdog.run_watchdog,
             kwargs={
                 "stop_event": self.stop_event,
                 "force_recover_event": self.force_recover_event,
-                "on_status": lambda txt, st: self.root.after(0, self._update_status, txt, st),
-                "on_recovery": lambda: self.root.after(0, self._inc_recovery),
-                "on_proc_state": lambda rb, ap: self.root.after(0, self._update_procs, rb, ap),
-                "on_version": lambda ver: self.root.after(0, self._update_version, ver),
+                "on_status": lambda txt, st: _safe_after(self._update_status, txt, st),
+                "on_recovery": lambda: _safe_after(self._inc_recovery),
+                "on_proc_state": lambda rb, ap: _safe_after(self._update_procs, rb, ap),
+                "on_version": lambda ver: _safe_after(self._update_version, ver),
             },
             daemon=True,
         )
@@ -1773,24 +1954,31 @@ class WatchdogGUI:
     def _restart_app(self) -> None:
         """Cleanly restart Watchdog GUI (inherits Admin privileges without UAC prompt)."""
         logging.getLogger("watchdog").info("🔁 Đang khởi động lại Roblox Watchdog...")
+        self._closing = True
         if self.stop_event:
             self.stop_event.set()
+        self._release_singleton_lock()
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
             except Exception:
                 pass
-        self.discord_ctrl.stop()
+        try:
+            self.discord_ctrl.stop()
+        except Exception:
+            pass
         script = Path(__file__).resolve()
-        subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent))
+        subprocess.Popen([sys.executable, str(script), "--wait-lock"], cwd=str(script.parent))
         self.root.destroy()
         os._exit(0)
 
     def _emergency_exit(self) -> None:
+        self._closing = True
         if self.stop_event:
             self.stop_event.set()
+        self._release_singleton_lock()
         self.cancel_shutdown_timer(silent=True)
-        self.discord_ctrl.stop()
+        threading.Thread(target=self.discord_ctrl.stop, daemon=True).start()
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
@@ -1806,10 +1994,17 @@ class WatchdogGUI:
         watchdog.kill_process_name(watchdog.ROBLOX_PROCESS)
         if app_proc:
             watchdog.kill_process_name(app_proc)
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
         os._exit(0)
 
     def _update_status(self, text: str, state: str) -> None:
+        if self._closing:
+            return
+        if self.stop_event and self.stop_event.is_set() and state != "stopped":
+            return
         color_map = {
             "running": (GREEN, GREEN_BG, i18n.t("status_running", self.lang)),
             "recovering": (AMBER, AMBER_BG, i18n.t("status_recovering", self.lang)),
@@ -1838,6 +2033,8 @@ class WatchdogGUI:
             self.kpi_tool_val[0].configure(text=up_txt if app_up else down_txt, text_color=GREEN if app_up else RED)
 
     def _tick_ui(self) -> None:
+        if self._closing:
+            return
         uptime_str = "00:00:00"
         if self.start_ts and self.worker_thread and self.worker_thread.is_alive():
             elapsed = int(time.time() - self.start_ts)
@@ -1870,7 +2067,8 @@ class WatchdogGUI:
             self.timer_sub_lbl.configure(text=i18n.t("timer_idle", self.lang), text_color=MUTED)
             self.timer_progress.set(0)
 
-        self.root.after(1000, self._tick_ui)
+        if not self._closing:
+            self.root.after(1000, self._tick_ui)
 
     # ── APP SELF-UPDATE & PUBLISH ───────────────────────────────
     def _schedule_periodic_update_check(self) -> None:
@@ -2261,29 +2459,48 @@ class WatchdogGUI:
         ).pack(side="right")
 
     def _poll_logs(self) -> None:
+        if self._closing:
+            return
         while not self.log_queue.empty():
             level, msg = self.log_queue.get_nowait()
             tag = level if level in ("INFO", "WARNING", "ERROR") else "INFO"
             self.log_box._textbox.insert("end", msg + "\n", tag)
             self.log_box._textbox.see("end")
-        self.root.after(150, self._poll_logs)
+        if not self._closing:
+            self.root.after(150, self._poll_logs)
 
     def _on_close(self) -> None:
+        self._closing = True
         if self.stop_event:
             self.stop_event.set()
+        self._release_singleton_lock()
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
             except Exception:
                 pass
-        self.discord_ctrl.stop()
-        self.root.destroy()
+            self.tray_icon = None
+        t = threading.Thread(target=self.discord_ctrl.stop, daemon=True)
+        t.start()
+        t.join(timeout=0.4)
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
 
 def main() -> None:
     try:
+        os.chdir(str(watchdog.BASE_DIR))
+        wait_lock = 3.0 if "--wait-lock" in sys.argv else 0.0
+        singleton_sock = acquire_singleton_lock(wait_sec=wait_lock)
+        if singleton_sock is None:
+            # Another Watchdog instance is already open (and was just signaled to focus)
+            return
         root = ctk.CTk()
-        WatchdogGUI(root)
+        WatchdogGUI(root, singleton_sock=singleton_sock)
         root.mainloop()
     except Exception as exc:
         import traceback

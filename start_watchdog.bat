@@ -10,8 +10,9 @@ if /i "%~1"=="--no-elevate" (
 )
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '--no-elevate' -Verb RunAs" >nul 2>&1
-    if %errorlevel% equ 0 exit /b 0
+    set "WD_SELF=%~f0"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $p = Start-Process -FilePath $env:WD_SELF -ArgumentList '--no-elevate' -Verb RunAs -PassThru -ErrorAction Stop; if ($p) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+    if !errorlevel! equ 0 exit /b 0
     echo [!] Khong xin duoc quyen Administrator, tiep tuc chay o che do thuong...
 )
 :after_uac
@@ -127,10 +128,18 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+set "GUI_ARGS="
+:collect_args
+if "%~1"=="" goto :args_done
+if /i not "%~1"=="--no-elevate" set "GUI_ARGS=!GUI_ARGS! "%~1""
+shift
+goto :collect_args
+:args_done
+
 for %%F in ("%PY_EXE%") do set "PYW_EXE=%%~dpFpythonw.exe"
 if exist "%PYW_EXE%" (
-    start "Roblox Watchdog" /D "%~dp0" "%PYW_EXE%" gui.py %*
+    start "Roblox Watchdog" /D "%~dp0" "%PYW_EXE%" gui.py !GUI_ARGS!
 ) else (
-    start "Roblox Watchdog" /D "%~dp0" "%PY_EXE%" gui.py %*
+    start "Roblox Watchdog" /D "%~dp0" "%PY_EXE%" gui.py !GUI_ARGS!
 )
 exit /b 0
