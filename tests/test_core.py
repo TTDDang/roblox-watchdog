@@ -451,5 +451,29 @@ class TestWatchdogReliability(unittest.TestCase):
         )
 
 
+class TestMultiDeviceDiscord(unittest.TestCase):
+    def test_device_matches_and_routing(self):
+        self.assertTrue(discord_bot.device_matches("laptop", "Laptop-Win11"))
+        self.assertTrue(discord_bot.device_matches("Desktop", "Desktop"))
+        self.assertFalse(discord_bot.device_matches("Desktop", "Laptop-Win11"))
+
+        ctrl = discord_bot.DiscordController(None)
+        ctrl.channel_id = 111111
+
+        desktop_cfg = {"device_name": "Desktop", "discord_primary_slash": True}
+        laptop_cfg = {"device_name": "Laptop", "discord_primary_slash": False}
+
+        # 1. Per-channel isolation: command in channel 222222 ignored by controller bound to 111111
+        self.assertFalse(ctrl.should_handle_interaction(222222, target_device=None, cfg=desktop_cfg))
+        # Matching channel handled by primary
+        self.assertTrue(ctrl.should_handle_interaction(111111, target_device=None, cfg=desktop_cfg))
+        # Non-primary ignores untagged slash commands even on same channel
+        self.assertFalse(ctrl.should_handle_interaction(111111, target_device=None, cfg=laptop_cfg))
+
+        # 2. Explicit `may` selector routes exclusively to matching device
+        self.assertFalse(ctrl.should_handle_interaction(111111, target_device="Laptop", cfg=desktop_cfg))
+        self.assertTrue(ctrl.should_handle_interaction(111111, target_device="Laptop", cfg=laptop_cfg))
+
+
 if __name__ == "__main__":
     unittest.main()

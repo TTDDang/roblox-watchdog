@@ -912,6 +912,8 @@ class WatchdogGUI:
         self.gemini_key_var = tk.StringVar()
         self.channel_id_var = tk.StringVar()
         self.owner_id_var = tk.StringVar()
+        self.device_name_var = tk.StringVar()
+        self.primary_slash_var = tk.BooleanVar(value=True)
         self._token_visible = False
         self._gemini_key_visible = False
 
@@ -947,7 +949,7 @@ class WatchdogGUI:
         ).grid(row=2, column=2, padx=(6, 16), pady=6)
 
         id_row = ctk.CTkFrame(card, fg_color="transparent")
-        id_row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 14))
+        id_row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=16, pady=(6, 6))
         id_row.grid_columnconfigure(1, weight=1)
         id_row.grid_columnconfigure(3, weight=1)
         ctk.CTkLabel(id_row, text="Channel ID:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
@@ -962,6 +964,28 @@ class WatchdogGUI:
         ctk.CTkEntry(id_row, textvariable=self.owner_id_var, fg_color=INPUT_BG, border_color=BORDER).grid(
             row=0, column=3, sticky="ew", padx=(8, 0)
         )
+
+        dev_row = ctk.CTkFrame(card, fg_color="transparent")
+        dev_row.grid(row=4, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 14))
+        dev_row.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(dev_row, text="Tên máy (Device):", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).grid(
+            row=0, column=0, sticky="w"
+        )
+        ctk.CTkEntry(
+            dev_row,
+            textvariable=self.device_name_var,
+            placeholder_text="Ví dụ: Desktop, Laptop...",
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+        ).grid(row=0, column=1, sticky="ew", padx=(8, 16))
+        ctk.CTkSwitch(
+            dev_row,
+            text="Nhận lệnh /slash không cần ?may=",
+            variable=self.primary_slash_var,
+            font=ctk.CTkFont("Segoe UI", 11),
+            text_color=MUTED,
+            progress_color=ACCENT,
+        ).grid(row=0, column=2, sticky="w")
 
         act = ctk.CTkFrame(page, fg_color="transparent")
         act.pack(fill="x", pady=(0, 14))
@@ -985,10 +1009,10 @@ class WatchdogGUI:
         guide_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=14)
         guide_card.pack(fill="x")
         guide = (
-            "Tính năng điều khiển từ xa trên Discord:\n"
-            "• /chat <yêu cầu>: Trả lời & nhìn ảnh bấm nút siêu nhanh (~2s) qua Gemini API (dán Gemini API Key ở trên).\n"
-            "• /agent <yêu cầu>: Chạy Antigravity CLI (gemini-4-neon-low, không nghĩ sâu) để đọc log / sửa code trên PC.\n"
-            "• Lệnh nhanh: /panel • /click x y • /scroll len/xuong • /key <phím> • /roblox_only • /anti_afk."
+            "Tính năng điều khiển từ xa trên Discord (hỗ trợ 1 Bot cho N thiết bị):\n"
+            "• Cách 1 (Khuyên dùng nhiều máy): Tạo kênh riêng cho từng máy (#desktop, #laptop) trong cùng server, dán Channel ID của mỗi kênh vào đúng máy đó — dùng chung 1 Bot Token không bao giờ đụng nhau.\n"
+            "• Cách 2 (Chung 1 kênh): Đặt 'Tên máy' riêng (vd Desktop, Laptop); bấm nút trên đúng Panel của máy đó, hoặc thêm tham số `may:Laptop` trong lệnh (/panel, /click, /chat, /agent...); tắt 'Nhận lệnh /slash...' ở máy phụ.\n"
+            "• Lệnh nhanh: /chat • /agent • /panel • /click x y • /scroll len/xuong • /key <phím> • /roblox_only • /anti_afk."
         )
         self.guide_lbl = ctk.CTkLabel(
             guide_card, text=guide, justify="left", anchor="w", wraplength=560,
@@ -1215,6 +1239,8 @@ class WatchdogGUI:
         self.gemini_key_var.set(cfg.get("gemini_api_key", ""))
         self.channel_id_var.set(str(cfg.get("discord_channel_id", "")))
         self.owner_id_var.set(str(cfg.get("discord_owner_id", "")))
+        self.device_name_var.set(discord_bot.get_device_name(cfg))
+        self.primary_slash_var.set(bool(cfg.get("discord_primary_slash", True)))
         self._refresh_profile_list(cfg)
         self.root.after(300, self._refresh_roblox_versions)
 
@@ -1576,6 +1602,8 @@ class WatchdogGUI:
             cfg["gemini_api_key"] = self.gemini_key_var.get().strip()
             cfg["discord_channel_id"] = self.channel_id_var.get().strip()
             cfg["discord_owner_id"] = self.owner_id_var.get().strip()
+            cfg["device_name"] = self.device_name_var.get().strip()
+            cfg["discord_primary_slash"] = bool(self.primary_slash_var.get())
 
             watchdog.save_config(cfg)
             logging.getLogger("watchdog").info("Đã lưu cấu hình mới vào config.json.")

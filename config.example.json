@@ -49,6 +49,8 @@
   "discord_channel_id": "",
   "discord_owner_id": "",
   "discord_panel_message_id": "",
+  "device_name": "",
+  "discord_primary_slash": true,
   "feedback_relay_url": "",
   "auto_detect_errors": true,
   "auto_send_crash_relay": false

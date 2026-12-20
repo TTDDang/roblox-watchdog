@@ -1,5 +1,5 @@
 {
-  "version": "1.2.10",
-  "notes": "Strip quotes from pasted paths and auto-match companion process/window cleanly",
+  "version": "1.3.0",
+  "notes": "Multi-device Discord bot routing (per-channel isolation, device targeting, scoped panels)",
   "updated_at": "2026-12-20"
 }

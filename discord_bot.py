@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -21,6 +22,28 @@ from PIL import ImageDraw, ImageGrab
 import i18n
 import roblox_updater
 import watchdog
+
+
+def get_device_name(cfg: dict | None = None) -> str:
+    """Return configured device label or host computer name for multi-PC routing."""
+    if cfg is None:
+        try:
+            cfg = watchdog.load_config()
+        except Exception:
+            cfg = {}
+    custom = str(cfg.get("device_name") or "").strip()
+    return custom or platform.node() or os.environ.get("COMPUTERNAME") or "PC"
+
+
+def device_matches(target: str | None, local_name: str) -> bool:
+    """Return True if `target` device selector matches `local_name`."""
+    if not target or not target.strip():
+        return False
+    q = target.strip().lower()
+    loc = (local_name or "").strip().lower()
+    if not loc:
+        return False
+    return q == loc or q in loc
 
 
 def draw_coordinate_grid(img, step: int = 200):
@@ -574,6 +597,18 @@ class ControlPanelView(discord.ui.View):
         self.btn_kill_apps.label = i18n.t("dc_btn_kill", lang)
         self.add_item(SystemActionSelect(controller))
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Multi-device guard: ignore button presses targeting another PC's panel message
+        if interaction.message is not None:
+            panel_id = self.controller.panel_message_id
+            if panel_id and interaction.message.id != panel_id:
+                return False
+            if not panel_id and interaction.message.embeds:
+                desc = interaction.message.embeds[0].description or ""
+                if f"**`{get_device_name()}`**" not in desc:
+                    return False
+        return True
+
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
         logging.getLogger("watchdog").error(f"Lỗi tương tác Discord ({getattr(item, 'custom_id', item)}): {error}")
         try:
@@ -709,6 +744,25 @@ class DiscordController:
         self._agent_busy = False
         self._last_interaction_id: str | None = None
         self.running = False
+
+    def should_handle_interaction(
+        self,
+        channel_id: int | None,
+        target_device: str | None = None,
+        cfg: dict | None = None,
+    ) -> bool:
+        """Route slash commands cleanly across N devices sharing 1 Bot Token."""
+        if cfg is None:
+            try:
+                cfg = watchdog.load_config()
+            except Exception:
+                cfg = {}
+        local_dev = get_device_name(cfg)
+        if target_device and target_device.strip():
+            return device_matches(target_device, local_dev)
+        if self.channel_id and channel_id and channel_id != self.channel_id:
+            return False
+        return bool(cfg.get("discord_primary_slash", True))
 
     def _find_agy_exe(self) -> str | None:
         found = shutil.which("agy")
@@ -960,7 +1014,7 @@ class DiscordController:
         rb_up = watchdog.ROBLOX_PROCESS.lower() in procs
         ap_up = True if roblox_only else bool(app_proc and app_proc in procs)
         wd_running = bool(self.gui.worker_thread and self.gui.worker_thread.is_alive())
-        pc_name = os.environ.get("COMPUTERNAME", "PC")
+        pc_name = get_device_name(cfg)
 
         uptime_str = "00:00:00"
         if self.gui.start_ts and wd_running:
@@ -1089,22 +1143,28 @@ class DiscordController:
     async def _find_all_existing_panels(self, channel) -> list[discord.Message]:
         found: list[discord.Message] = []
         seen_ids: set[int] = set()
-        saved_id_str = str(watchdog.load_config().get("discord_panel_message_id") or "").strip()
+        cfg = watchdog.load_config()
+        local_dev = get_device_name(cfg)
+        dev_marker = f"**`{local_dev}`**"
+        saved_id_str = str(cfg.get("discord_panel_message_id") or "").strip()
         if saved_id_str.isdigit():
             try:
                 msg = await channel.fetch_message(int(saved_id_str))
                 if msg and self.bot and msg.author.id == self.bot.user.id:
-                    found.append(msg)
-                    seen_ids.add(msg.id)
+                    desc = (msg.embeds[0].description or "") if msg.embeds else ""
+                    if not desc or dev_marker in desc:
+                        found.append(msg)
+                        seen_ids.add(msg.id)
             except Exception:
                 pass
         try:
-            async for msg in channel.history(limit=15):
+            async for msg in channel.history(limit=20):
                 if msg.id in seen_ids:
                     continue
                 if self.bot and msg.author.id == self.bot.user.id and msg.embeds:
                     title = msg.embeds[0].title or ""
-                    if "Bảng điều khiển Roblox Watchdog" in title:
+                    desc = msg.embeds[0].description or ""
+                    if ("Bảng điều khiển" in title or "Control Panel" in title) and dev_marker in desc:
                         found.append(msg)
                         seen_ids.add(msg.id)
         except Exception:
@@ -1266,16 +1326,20 @@ class DiscordController:
                     logger.error(f"Không thể gửi lại Bảng điều khiển: {exc}")
 
         @bot.tree.command(name="panel", description="Gửi lại bảng điều khiển mới (tự xóa bảng cũ)")
-        async def slash_panel(interaction: discord.Interaction):
+        async def slash_panel(interaction: discord.Interaction, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True)
             await self._post_panel(interaction.channel, reuse_existing=False, delete_old=True)
-            await interaction.followup.send("✅ Đã xóa bảng cũ và gửi lại bảng điều khiển mới!", ephemeral=True)
+            await interaction.followup.send(f"✅ [{get_device_name()}] Đã gửi lại bảng điều khiển mới!", ephemeral=True)
 
         @bot.tree.command(name="update_roblox", description="Kiểm tra và cập nhật Roblox Standalone từ CDN chính chủ")
-        async def slash_update_roblox(interaction: discord.Interaction):
+        async def slash_update_roblox(interaction: discord.Interaction, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
@@ -1287,7 +1351,10 @@ class DiscordController:
             prompt: str,
             tiep_tuc: bool = False,
             kem_anh: bool = False,
+            may: str | None = None,
         ):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             await self.handle_fast_chat(
                 interaction, prompt, continue_conv=tiep_tuc, with_screen=kem_anh
             )
@@ -1299,26 +1366,33 @@ class DiscordController:
             tiep_tuc: bool = False,
             kem_anh: bool = False,
             suy_nghi_sau: bool = False,
+            may: str | None = None,
         ):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             await self.handle_agent_prompt(
                 interaction, prompt, continue_conv=tiep_tuc, with_screen=kem_anh, deep_think=suy_nghi_sau
             )
 
         @bot.tree.command(name="click", description="Click chuột từ xa tại tọa độ (x, y)")
-        async def slash_click(interaction: discord.Interaction, x: int, y: int):
+        async def slash_click(interaction: discord.Interaction, x: int, y: int, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
             watchdog.click_at(x, y)
-            await interaction.response.send_message(f"🖱️ Đã click tại `({x}, {y})`.", ephemeral=True)
+            await interaction.response.send_message(f"🖱️ [{get_device_name()}] Đã click tại `({x}, {y})`.", ephemeral=True)
 
         @bot.tree.command(name="key", description="Bấm một phím từ xa (space, esc, enter, e, f1...)")
-        async def slash_key(interaction: discord.Interaction, key: str):
+        async def slash_key(interaction: discord.Interaction, key: str, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
             if watchdog.press_key(key):
-                await interaction.response.send_message(f"⌨️ Đã bấm phím `{key}`.", ephemeral=True)
+                await interaction.response.send_message(f"⌨️ [{get_device_name()}] Đã bấm phím `{key}`.", ephemeral=True)
             else:
                 await interaction.response.send_message(f"❌ Phím không hợp lệ: `{key}`", ephemeral=True)
 
@@ -1335,7 +1409,10 @@ class DiscordController:
             so_nac: int = 5,
             x: int | None = None,
             y: int | None = None,
+            may: str | None = None,
         ):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
@@ -1351,31 +1428,37 @@ class DiscordController:
             buf.seek(0)
             pos_txt = f" tại `({x}, {y})`" if (x is not None and y is not None) else ""
             await interaction.followup.send(
-                f"🖱️ Đã **{huong.name}** `{mag}` nấc{pos_txt}.",
+                f"🖱️ [{get_device_name()}] Đã **{huong.name}** `{mag}` nấc{pos_txt}.",
                 file=discord.File(buf, filename="after_scroll.png"),
                 ephemeral=True,
             )
 
         @bot.tree.command(name="roblox_only", description="Bật/Tắt chế độ chỉ theo dõi Roblox (không dùng tool phụ)")
-        async def slash_roblox_only(interaction: discord.Interaction, bat: bool | None = None):
+        async def slash_roblox_only(interaction: discord.Interaction, bat: bool | None = None, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
             state = self.set_roblox_only_mode(bat)
             txt = "🎮 Đã **BẬT Chế độ chỉ Roblox** (bỏ qua tool phụ)." if state else "🔧 Đã **TẮT Chế độ chỉ Roblox** (theo dõi cả tool phụ)."
-            await interaction.response.send_message(txt, ephemeral=True)
+            await interaction.response.send_message(f"[{get_device_name()}] {txt}", ephemeral=True)
 
         @bot.tree.command(name="anti_afk", description="Đặt chu kỳ Anti-AFK nhấn Space (phút, 0 = tắt)")
-        async def slash_anti_afk(interaction: discord.Interaction, phut: int):
+        async def slash_anti_afk(interaction: discord.Interaction, phut: int, may: str | None = None):
+            if not self.should_handle_interaction(interaction.channel_id, may):
+                return
             if self.owner_id and interaction.user.id != self.owner_id:
                 await interaction.response.send_message("⛔ Bạn không có quyền.", ephemeral=True)
                 return
             mins = self.set_anti_afk_mins(phut)
             msg = f"🕹️ Đã bật **Anti-AFK** (nhấn `Space` mỗi **{mins} phút**)." if mins > 0 else "🕹️ Đã **TẮT Anti-AFK**."
-            await interaction.response.send_message(msg, ephemeral=True)
+            await interaction.response.send_message(f"[{get_device_name()}] {msg}", ephemeral=True)
 
         @bot.command(name="panel")
-        async def cmd_panel(ctx: commands.Context):
+        async def cmd_panel(ctx: commands.Context, *, may: str | None = None):
+            if not self.should_handle_interaction(ctx.channel.id, may):
+                return
             if self.owner_id and ctx.author.id != self.owner_id:
                 return
             await self._post_panel(ctx.channel, reuse_existing=False, delete_old=True)
