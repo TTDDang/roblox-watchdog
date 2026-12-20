@@ -1534,8 +1534,8 @@ class WatchdogGUI:
     def _save_ui_to_cfg(self) -> None:
         try:
             cfg = watchdog.load_config()
-            cfg["roblox_exe_path"] = self.roblox_path_var.get().strip()
-            app_path = self.app_path_var.get().strip()
+            cfg["roblox_exe_path"] = self.roblox_path_var.get().strip().strip('"').strip("'")
+            app_path = self.app_path_var.get().strip().strip('"').strip("'")
             cfg["my_app_path"] = app_path
             cfg["my_app_process_name"] = Path(app_path).name if app_path else ""
             cfg["roblox_startup_wait_sec"] = max(1, int(self.roblox_startup_var.get().strip()))

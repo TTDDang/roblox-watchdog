@@ -546,6 +546,29 @@ def find_window_by_title(title_exact_or_sub: str, exact: bool = False) -> tuple[
     return None
 
 
+def _clean_path_str(raw: str | None) -> str:
+    """Strip whitespace and surrounding quotes (e.g. from Explorer 'Copy as path')."""
+    return (raw or "").strip().strip('"').strip("'")
+
+
+def _is_placeholder_app_path(path_str: str) -> bool:
+    if not path_str:
+        return True
+    if "Path\\To\\" in path_str or "Path/To/" in path_str:
+        return True
+    return Path(path_str).name.lower() == "companionapp.exe"
+
+
+def _resolve_app_proc_name(cfg: dict) -> str:
+    """Resolve companion app process name cleanly, repairing empty/placeholder entries."""
+    app_cfg_path = _clean_path_str(cfg.get("my_app_path"))
+    raw_proc = (cfg.get("my_app_process_name") or "").strip().lower()
+    if app_cfg_path and not _is_placeholder_app_path(app_cfg_path):
+        if not raw_proc or raw_proc == "companionapp.exe":
+            return Path(app_cfg_path).name.lower()
+    return raw_proc
+
+
 def _spawn_process_or_open(cmd: list[str], cwd: str, fallback_target: Path | str, logger: logging.Logger) -> int | None:
     """Launch a subprocess, falling back to OS shell open (UAC-capable) on WinError 740 / OSError."""
     try:
@@ -558,7 +581,7 @@ def _spawn_process_or_open(cmd: list[str], cwd: str, fallback_target: Path | str
 
 
 def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event | None = None) -> None:
-    roblox_exe = (cfg.get("roblox_exe_path") or "").strip()
+    roblox_exe = _clean_path_str(cfg.get("roblox_exe_path"))
     is_placeholder = "Path\\To\\" in roblox_exe or "Path/To/" in roblox_exe
     if roblox_exe and not is_placeholder:
         exe_path = Path(roblox_exe)
@@ -646,8 +669,8 @@ def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event
 
 
 def launch_my_app(cfg: dict, logger: logging.Logger) -> int | None:
-    app_path_str = (cfg.get("my_app_path") or "").strip()
-    if not app_path_str or "Path\\To\\YourTool" in app_path_str or "CompanionApp.exe" in app_path_str:
+    app_path_str = _clean_path_str(cfg.get("my_app_path"))
+    if _is_placeholder_app_path(app_path_str):
         logger.warning("Chưa cấu hình 'my_app_path' trong config.json, bỏ qua bước mở tool riêng.")
         return None
 
@@ -743,43 +766,83 @@ def capture_screen_thumbnail():
         return None
 
 
-def click_attach_button(cfg: dict, logger: logging.Logger, stop_event: threading.Event | None = None) -> None:
+def _match_attach_window(
+    pid: int,
+    title: str,
+    target_title: str,
+    target_pid: int | None,
+    app_pids: set[int],
+    app_stem: str,
+) -> bool:
+    """Match a visible window belonging to the companion tool via explicit title, PID, process, or stem."""
+    t_low = (title or "").lower()
+    if target_title and target_title != "companionapp" and target_title in t_low:
+        return True
+    if target_pid and pid == target_pid:
+        return True
+    if pid in app_pids:
+        return True
+    if app_stem and app_stem not in ("companionapp", "yourtool") and app_stem in t_low:
+        return True
+    return False
+
+
+def click_attach_button(
+    cfg: dict,
+    logger: logging.Logger,
+    target_pid: int | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
     """Wait for the tool's main window and click its Attach button."""
     if not cfg.get("auto_click_attach", False):
+        logger.info("ℹ️ Bỏ qua bước tự bấm Attach (tùy chọn 'Tự bấm Attach' đang TẮT).")
         return
 
-    target_title = (cfg.get("attach_window_title") or "CompanionApp").lower()
+    raw_title = (cfg.get("attach_window_title") or "").strip()
+    target_title = raw_title.lower()
+    app_path_str = _clean_path_str(cfg.get("my_app_path"))
+    app_proc_name = _resolve_app_proc_name(cfg)
+    app_stem = Path(app_path_str).stem.lower() if app_path_str else (Path(app_proc_name).stem.lower() if app_proc_name else "")
+
     offset_right = int(cfg.get("attach_offset_from_right", 48))
     offset_top = int(cfg.get("attach_offset_from_top", 56))
-    wait_sec = int(cfg.get("wait_after_app_launch_sec", 5))
+    wait_sec = max(1, int(cfg.get("wait_after_app_launch_sec", 5)))
+    label_hint = raw_title if (raw_title and target_title != "companionapp") else (app_proc_name or "tool phụ")
 
-    logger.info(f"Đợi {wait_sec}s để cửa sổ '{target_title}' tải xong trước khi bấm Attach...")
+    logger.info(f"Đợi {wait_sec}s để cửa sổ '{label_hint}' tải xong trước khi bấm Attach...")
     if _interruptible_sleep(wait_sec, stop_event):
         return
 
-    for _ in range(10):
+    if not IS_WINDOWS or user32 is None:
+        return
+
+    for _ in range(12):
         if stop_event and stop_event.is_set():
             return
-        for hwnd, _pid, title in enum_visible_windows():
-            if target_title in title.lower():
-                rect = RECT()
-                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                    width = rect.right - rect.left
-                    height = rect.bottom - rect.top
-                    if width > 400 and height > 250:
-                        user32.ShowWindow(hwnd, SW_RESTORE)
-                        user32.SetForegroundWindow(hwnd)
-                        if _interruptible_sleep(0.4, stop_event):
-                            return
-                        click_x = rect.right - offset_right
-                        click_y = rect.top + offset_top
-                        logger.info(f"Bấm Attach tại ({click_x}, {click_y}) trên cửa sổ '{title}'")
-                        click_at(click_x, click_y)
+        procs = get_running_processes()
+        app_pids = set(procs.get(app_proc_name, [])) if app_proc_name else set()
+
+        for hwnd, pid, title in enum_visible_windows():
+            if not _match_attach_window(pid, title, target_title, target_pid, app_pids, app_stem):
+                continue
+            rect = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                width = rect.right - rect.left
+                height = rect.bottom - rect.top
+                if width > 250 and height > 150:
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.SetForegroundWindow(hwnd)
+                    if _interruptible_sleep(0.4, stop_event):
                         return
+                    click_x = rect.right - offset_right
+                    click_y = rect.top + offset_top
+                    logger.info(f"Bấm Attach tại ({click_x}, {click_y}) trên cửa sổ '{title}' (PID={pid})")
+                    click_at(click_x, click_y)
+                    return
         if _interruptible_sleep(1, stop_event):
             return
 
-    logger.warning(f"Không tìm thấy cửa sổ '{target_title}' để bấm Attach.")
+    logger.warning(f"Không tìm thấy cửa sổ '{label_hint}' (PID={target_pid}) để bấm Attach.")
 
 
 def recover(
@@ -840,7 +903,7 @@ def recover(
     if is_roblox_only(cfg):
         return None, session_start
     new_pid = launch_my_app(cfg, logger)
-    click_attach_button(cfg, logger, stop_event=stop_event)
+    click_attach_button(cfg, logger, target_pid=new_pid, stop_event=stop_event)
     return new_pid, session_start
 
 
@@ -987,7 +1050,7 @@ def run_watchdog(
     interval = max(2, int(cfg.get("check_interval_sec", 5)))
     hang_threshold = max(1, int(cfg.get("hang_threshold_checks", 3)))
     keywords = cfg.get("error_window_keywords") or []
-    app_proc_name = (cfg.get("my_app_process_name") or "").strip().lower()
+    app_proc_name = "" if is_roblox_only(cfg) else _resolve_app_proc_name(cfg)
     check_log = bool(cfg.get("check_roblox_disconnect_log", True))
 
     tracked_app_pid: int | None = None
@@ -1130,7 +1193,8 @@ def run_watchdog(
                 hang_threshold = max(1, int(cfg.get("hang_threshold_checks", 3)))
                 keywords = cfg.get("error_window_keywords") or []
                 roblox_only = is_roblox_only(cfg)
-                app_proc_name = "" if roblox_only else (cfg.get("my_app_process_name") or "").strip().lower()
+                app_cfg_path = _clean_path_str(cfg.get("my_app_path"))
+                app_proc_name = "" if roblox_only else _resolve_app_proc_name(cfg)
                 check_log = bool(cfg.get("check_roblox_disconnect_log", True))
 
                 procs = get_running_processes()
@@ -1188,15 +1252,7 @@ def run_watchdog(
                     continue
 
                 # 3. Check if companion app crashed/closed (only when configured & not Roblox-only)
-                app_cfg_path = (cfg.get("my_app_path") or "").strip()
-                if (
-                    not roblox_only
-                    and not my_app_pids
-                    and app_cfg_path
-                    and "Path\\To\\" not in app_cfg_path
-                    and "Path/To/" not in app_cfg_path
-                    and "CompanionApp.exe" not in app_cfg_path
-                ):
+                if not roblox_only and not my_app_pids and not _is_placeholder_app_path(app_cfg_path):
                     logger.warning("Tool riêng đã bị tắt/crash. Khởi động lại toàn bộ...")
                     if do_recover([], "My app process missing", windows):
                         break

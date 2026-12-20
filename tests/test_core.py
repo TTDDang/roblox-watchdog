@@ -429,6 +429,27 @@ class TestWatchdogReliability(unittest.TestCase):
             watchdog.load_config = orig_load
             watchdog.get_running_processes = orig_procs
 
+    def test_clean_path_and_companion_matching(self):
+        self.assertEqual(watchdog._clean_path_str('  "C:\\Tools\\MyApp.exe"  '), "C:\\Tools\\MyApp.exe")
+        self.assertFalse(watchdog._is_placeholder_app_path("D:\\CompanionApp\\RealExecutor.exe"))
+        self.assertTrue(watchdog._is_placeholder_app_path("C:\\Path\\To\\CompanionApp.exe"))
+        self.assertEqual(
+            watchdog._resolve_app_proc_name({"my_app_path": '"D:\\Tools\\Loader.exe"', "my_app_process_name": "CompanionApp.exe"}),
+            "loader.exe",
+        )
+        self.assertTrue(
+            watchdog._match_attach_window(
+                pid=100, title="Real Window", target_title="companionapp",
+                target_pid=100, app_pids=set(), app_stem="loader",
+            )
+        )
+        self.assertTrue(
+            watchdog._match_attach_window(
+                pid=999, title="Loader UI", target_title="",
+                target_pid=None, app_pids=set(), app_stem="loader",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

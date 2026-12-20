@@ -1,5 +1,5 @@
 {
-  "version": "1.2.8",
-  "notes": "Fix WinError 740 app launch fallback, placeholder CompanionApp loop, and guaranteed Stop/status reset",
+  "version": "1.2.10",
+  "notes": "Strip quotes from pasted paths and auto-match companion process/window cleanly",
   "updated_at": "2026-12-20"
 }
