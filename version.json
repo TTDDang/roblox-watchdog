@@ -1,5 +1,5 @@
 {
-  "version": "1.2.8",
-  "notes": "Fix WinError 740 app launch fallback, placeholder CompanionApp loop, and guaranteed Stop/status reset",
+  "version": "1.2.9",
+  "notes": "Auto-detect tool window by PID/process for Inject/Attach and expose Attach settings in UI",
   "updated_at": "2026-12-20"
 }

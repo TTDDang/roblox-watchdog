@@ -806,6 +806,9 @@ class WatchdogGUI:
         self.anti_afk_var = tk.StringVar()
         self.game_xy_var = tk.StringVar()
         self.play_xy_var = tk.StringVar()
+        self.attach_title_var = tk.StringVar()
+        self.attach_right_var = tk.StringVar()
+        self.attach_top_var = tk.StringVar()
 
         path_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
         path_card.pack(fill="x", pady=(0, 12))
@@ -815,7 +818,7 @@ class WatchdogGUI:
         self._add_path_row(path_card, 1, "Tool riêng (.exe):", self.app_path_var)
 
         coord_row = ctk.CTkFrame(path_card, fg_color="transparent")
-        coord_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(6, 12))
+        coord_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(6, 6))
         for label, var in (("Chọn game (x,y):", self.game_xy_var), ("Nút Play (x,y):", self.play_xy_var)):
             ctk.CTkLabel(coord_row, text=label, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
             ctk.CTkEntry(coord_row, textvariable=var, width=100, fg_color=INPUT_BG, border_color=BORDER).pack(
@@ -826,6 +829,26 @@ class WatchdogGUI:
                 fg_color=INPUT_BG, hover_color=BORDER,
                 command=lambda v=var, lbl=label: self._pick_coordinate(v, lbl),
             ).pack(side="left", padx=(0, 18))
+
+        attach_row = ctk.CTkFrame(path_card, fg_color="transparent")
+        attach_row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(2, 12))
+        ctk.CTkLabel(attach_row, text="Tên cửa sổ Inject:", font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(
+            attach_row,
+            textvariable=self.attach_title_var,
+            placeholder_text="Để trống = tự nhận",
+            width=140,
+            fg_color=INPUT_BG,
+            border_color=BORDER,
+        ).pack(side="left", padx=(6, 12))
+        ctk.CTkLabel(attach_row, text="Cách phải:", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(attach_row, textvariable=self.attach_right_var, width=48, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(4, 10)
+        )
+        ctk.CTkLabel(attach_row, text="Cách trên:", font=ctk.CTkFont("Segoe UI", 11), text_color=MUTED).pack(side="left")
+        ctk.CTkEntry(attach_row, textvariable=self.attach_top_var, width=48, fg_color=INPUT_BG, border_color=BORDER).pack(
+            side="left", padx=(4, 0)
+        )
 
         # Timings Card (responsive 3-col or 2-col grid)
         t_card = ctk.CTkFrame(page, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -870,7 +893,7 @@ class WatchdogGUI:
         switches = [
             (i18n.t("sw_roblox_only", self.lang), self.roblox_only_var, None),
             ("Tự đóng popup Roblox VN", self.close_vn_var, None),
-            ("Tự bấm Attach", self.auto_attach_var, None),
+            ("Tự bấm Attach", self.auto_attach_var, self._on_auto_attach_toggle),
             ("Quét log mất kết nối", self.check_log_var, None),
             ("Tự tắt khi Roblox Update", self.check_update_var, None),
             ("Chờ có mạng trước khi Rejoin", self.wait_network_var, None),
@@ -1198,6 +1221,10 @@ class WatchdogGUI:
             self.game_xy_var.set(f"{clicks[0].get('x', 192)}, {clicks[0].get('y', 945)}")
         if len(clicks) >= 2:
             self.play_xy_var.set(f"{clicks[1].get('x', 905)}, {clicks[1].get('y', 268)}")
+        raw_att_title = (cfg.get("attach_window_title") or "").strip()
+        self.attach_title_var.set("" if raw_att_title.lower() == "companionapp" else raw_att_title)
+        self.attach_right_var.set(str(cfg.get("attach_offset_from_right", 48)))
+        self.attach_top_var.set(str(cfg.get("attach_offset_from_top", 56)))
         self.roblox_only_var.set(bool(cfg.get("roblox_only_mode", False)))
         self.close_vn_var.set(bool(cfg.get("close_vn_popup", True)))
         self.auto_attach_var.set(bool(cfg.get("auto_click_attach", True)))
@@ -1560,6 +1587,9 @@ class WatchdogGUI:
             cfg["roblox_only_mode"] = self.roblox_only_var.get()
             cfg["close_vn_popup"] = self.close_vn_var.get()
             cfg["auto_click_attach"] = self.auto_attach_var.get()
+            cfg["attach_window_title"] = self.attach_title_var.get().strip()
+            cfg["attach_offset_from_right"] = int(self.attach_right_var.get().strip() or 48)
+            cfg["attach_offset_from_top"] = int(self.attach_top_var.get().strip() or 56)
             cfg["check_roblox_disconnect_log"] = self.check_log_var.get()
             cfg["check_roblox_update"] = self.check_update_var.get()
             cfg["wait_for_network"] = self.wait_network_var.get()
@@ -1718,6 +1748,16 @@ class WatchdogGUI:
             )
         except Exception as exc:
             logging.getLogger("watchdog").warning(f"Không lưu được auto_start_watchdog: {exc}")
+
+    def _on_auto_attach_toggle(self) -> None:
+        try:
+            cfg = watchdog.load_config()
+            val = bool(self.auto_attach_var.get())
+            cfg["auto_click_attach"] = val
+            watchdog.save_config(cfg)
+            logging.getLogger("watchdog").info(f"💾 Tự bấm Attach/Inject: {'BẬT' if val else 'TẮT'}.")
+        except Exception as exc:
+            logging.getLogger("watchdog").warning(f"Không lưu được auto_click_attach: {exc}")
 
     def _on_start_minimized_toggle(self) -> None:
         try:
