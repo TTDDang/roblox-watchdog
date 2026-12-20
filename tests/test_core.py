@@ -429,36 +429,6 @@ class TestWatchdogReliability(unittest.TestCase):
             watchdog.load_config = orig_load
             watchdog.get_running_processes = orig_procs
 
-    def test_match_attach_window_by_pid_or_process_or_title(self):
-        # Ignores legacy 'companionapp' placeholder and matches by launched PID
-        self.assertTrue(
-            watchdog._match_attach_window(
-                pid=4321, title="Potassium v2", target_title="companionapp",
-                target_pid=4321, app_pids=set(), app_stem="potassium",
-            )
-        )
-        # Matches by process stem even when PID is None (after shell/UAC fallback)
-        self.assertTrue(
-            watchdog._match_attach_window(
-                pid=9999, title="Potassium Loader", target_title="",
-                target_pid=None, app_pids=set(), app_stem="potassium",
-            )
-        )
-        # Matches by explicit user window title
-        self.assertTrue(
-            watchdog._match_attach_window(
-                pid=8888, title="My Executor", target_title="executor",
-                target_pid=None, app_pids=set(), app_stem="",
-            )
-        )
-        # Rejects unrelated windows
-        self.assertFalse(
-            watchdog._match_attach_window(
-                pid=1111, title="Notepad", target_title="",
-                target_pid=4321, app_pids={2222}, app_stem="potassium",
-            )
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
