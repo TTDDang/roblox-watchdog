@@ -122,6 +122,21 @@ class TestVisionAndGrid(unittest.TestCase):
         self.assertAlmostEqual(cx, 690, delta=4)
         self.assertAlmostEqual(cy, 62, delta=4)
 
+    def test_find_vn_popup_close_pos_works_on_compact_laptop_1280x720(self):
+        # On 1280x720 (or 1080p@150% DPI), 640px wide popup is 50% of width and starts lower (~85px)
+        img = Image.new("RGB", (1280, 720), (50, 50, 50))
+        d = ImageDraw.Draw(img)
+        d.rectangle([320, 85, 960, 680], fill=(248, 248, 248))
+        # Dark X in top-right corner at (935, 108)
+        d.line([(928, 101), (942, 115)], fill=(30, 30, 30), width=3)
+        d.line([(928, 115), (942, 101)], fill=(30, 30, 30), width=3)
+
+        pos = watchdog.find_vn_popup_close_pos(img)
+        self.assertIsNotNone(pos)
+        cx, cy = pos
+        self.assertAlmostEqual(cx, 935, delta=5)
+        self.assertAlmostEqual(cy, 108, delta=5)
+
     def test_draw_coordinate_grid(self):
         src = Image.new("RGB", (800, 600), (20, 20, 30))
         out = discord_bot.draw_coordinate_grid(src, step=200)

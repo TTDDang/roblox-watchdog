@@ -497,42 +497,67 @@ def scroll_at(x: int | None = None, y: int | None = None, clicks: int = -5) -> N
 
 
 def find_vn_popup_close_pos(img=None) -> tuple[int, int] | None:
-    """Use PIL + numpy to locate the exact (x, y) of the top-left 'X' on the VN popup."""
+    """Use PIL + numpy to locate the 'X' close button on the Roblox VN popup across resolutions & DPI scales."""
     try:
         from PIL import ImageGrab
         import numpy as np
 
+        provided_img = img is not None
         if img is None:
             img = ImageGrab.grab()
         arr = np.asarray(img.convert("RGB"))
         h, w, _ = arr.shape
 
-        y1, y2 = int(h * 0.032), int(h * 0.14)
-        x1, x2 = int(w * 0.25), int(w * 0.75)
+        y1, y2 = max(16, int(h * 0.028)), int(h * 0.28)
+        x1, x2 = int(w * 0.15), int(w * 0.85)
         roi = arr[y1:y2, x1:x2]
 
-        white = (roi[:, :, 0] > 240) & (roi[:, :, 1] > 240) & (roi[:, :, 2] > 240)
+        # White / off-white modal header, ignoring full-width titlebars (>72% width) and tiny specks (<15%)
+        white = (roi[:, :, 0] > 225) & (roi[:, :, 1] > 225) & (roi[:, :, 2] > 225)
         row_counts = white.sum(axis=1)
-        popup_rows = np.where((row_counts > int(w * 0.15)) & (row_counts < int(w * 0.45)))[0]
+        popup_rows = np.where((row_counts > int(w * 0.15)) & (row_counts < int(w * 0.72)))[0]
         if len(popup_rows) == 0:
             return None
 
         top_rel = int(popup_rows[0])
-        col_mask = white[top_rel : min(top_rel + 40, roi.shape[0]), :].mean(axis=0) > 0.7
+        col_mask = white[top_rel : min(top_rel + 40, roi.shape[0]), :].mean(axis=0) > 0.65
         popup_cols = np.where(col_mask)[0]
         if len(popup_cols) == 0:
             return None
 
         left_rel = int(popup_cols[0])
-        box = roi[top_rel + 10 : top_rel + 55, left_rel + 10 : left_rel + 65]
-        dark = (box[:, :, 0] < 150) & (box[:, :, 1] < 150) & (box[:, :, 2] < 150)
-        ys, xs = np.where(dark)
-        if len(xs) < 5:
-            return None
+        right_rel = int(popup_cols[-1])
 
-        cx = x1 + left_rel + 10 + int(np.median(xs))
-        cy = y1 + top_rel + 10 + int(np.median(ys))
-        return cx, cy
+        dy1, dy2 = top_rel + max(6, int(h * 0.008)), top_rel + max(55, int(h * 0.055))
+        dx_inner = max(6, int(w * 0.004))
+        dx_outer = max(65, int(w * 0.045))
+
+        # Check top-left corner first (standard Roblox VN popup), then top-right fallback
+        corners = [
+            (left_rel + dx_inner, left_rel + dx_outer),
+            (max(left_rel, right_rel - dx_outer), max(left_rel, right_rel - dx_inner)),
+        ]
+        for cx1, cx2 in corners:
+            box = roi[dy1:dy2, cx1:cx2]
+            if box.size == 0:
+                continue
+            dark = (box[:, :, 0] < 150) & (box[:, :, 1] < 150) & (box[:, :, 2] < 150)
+            ys, xs = np.where(dark)
+            if len(xs) >= 5:
+                cx = x1 + cx1 + int(np.median(xs))
+                cy = y1 + dy1 + int(np.median(ys))
+                # Map grabbed pixels to SetCursorPos coordinate space if DPI-scaled
+                if not provided_img and IS_WINDOWS and user32 is not None:
+                    try:
+                        sys_w = int(user32.GetSystemMetrics(0))
+                        sys_h = int(user32.GetSystemMetrics(1))
+                        if sys_w > 0 and sys_h > 0 and (sys_w != w or sys_h != h):
+                            cx = int(round(cx * sys_w / w))
+                            cy = int(round(cy * sys_h / h))
+                    except Exception:
+                        pass
+                return cx, cy
+        return None
     except Exception:
         return None
 
@@ -600,6 +625,12 @@ def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event
             if stop_event and stop_event.is_set():
                 return
             roblox_win = find_window_by_title("Roblox", exact=True)
+            if not roblox_win:
+                rb_pids = set(get_running_processes().get(ROBLOX_PROCESS.lower(), []))
+                for hwnd_c, pid_c, title_c in enum_visible_windows():
+                    if pid_c in rb_pids and "roblox" in (title_c or "").lower():
+                        roblox_win = (hwnd_c, pid_c, title_c)
+                        break
             if roblox_win:
                 break
             if _interruptible_sleep(1, stop_event):
@@ -622,25 +653,30 @@ def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event
                 return
 
         if cfg.get("close_vn_popup", False):
-            for attempt in range(3):
+            # Poll up to ~6s because WebView popup on laptops often finishes rendering after window maximize
+            clicked_any = False
+            for attempt in range(7):
                 if stop_event and stop_event.is_set():
                     return
                 pos = find_vn_popup_close_pos()
-                if not pos:
-                    if attempt > 0:
-                        logger.info("Popup Roblox VN đã đóng thành công.")
-                    break
-                px, py = pos
-                logger.info(f"Tự động phát hiện dấu X popup VN tại ({px}, {py}) - bấm lần {attempt + 1}")
-                click_at(px, py)
-                if _interruptible_sleep(0.4, stop_event):
-                    return
-            else:
-                off = cfg.get("vn_popup_close_offset") or [690, 60]
-                px, py = int(off[0]), int(off[1])
-                click_at(px, py)
-            if _interruptible_sleep(1.0, stop_event):
-                return
+                if pos:
+                    px, py = pos
+                    clicked_any = True
+                    logger.info(f"Tự động phát hiện dấu X popup VN tại ({px}, {py}) - bấm đóng...")
+                    click_at(px, py)
+                    if _interruptible_sleep(0.8, stop_event):
+                        return
+                    # Verify whether popup closed cleanly
+                    if not find_vn_popup_close_pos():
+                        logger.info("✅ Popup Roblox VN đã đóng thành công.")
+                        break
+                else:
+                    if attempt == 0:
+                        logger.info("Đang chờ popup Roblox VN xuất hiện để tự đóng...")
+                    if _interruptible_sleep(0.9, stop_event):
+                        return
+            if not clicked_any:
+                logger.info("ℹ️ Không phát hiện popup Roblox VN trên màn hình (bỏ qua bước đóng popup).")
 
         for step in cfg.get("roblox_join_clicks") or []:
             if stop_event and stop_event.is_set():
