@@ -385,5 +385,50 @@ class TestAutoCrashDetection(unittest.TestCase):
                 reporter.PENDING_CRASH_PATH = orig_path
 
 
+class TestWatchdogReliability(unittest.TestCase):
+    def test_spawn_process_or_open_falls_back_on_winerror740(self):
+        import logging
+
+        orig_popen = watchdog.subprocess.Popen
+        orig_open = watchdog.open_path
+        opened = []
+
+        def _fake_popen(*_a, **_k):
+            raise OSError("The requested operation requires elevation")
+
+        watchdog.subprocess.Popen = _fake_popen
+        watchdog.open_path = lambda target: opened.append(str(target))
+        try:
+            pid = watchdog._spawn_process_or_open(["C:\\fake\\tool.exe"], "C:\\fake", "C:\\fake\\tool.exe", logging.getLogger("watchdog"))
+            self.assertIsNone(pid)
+            self.assertEqual(opened, ["C:\\fake\\tool.exe"])
+        finally:
+            watchdog.subprocess.Popen = orig_popen
+            watchdog.open_path = orig_open
+
+    def test_run_watchdog_resets_status_on_startup_config_error(self):
+        orig_load = watchdog.load_config
+        orig_procs = watchdog.get_running_processes
+        statuses = []
+
+        watchdog.load_config = lambda: {
+            "roblox_exe_path": "C:\\NonExistentFolder12345\\RobloxPlayerBeta.exe",
+            "check_roblox_update": False,
+            "launch_on_start": True,
+            "roblox_only_mode": True,
+            "wait_for_network": False,
+        }
+        watchdog.get_running_processes = lambda: {}
+        try:
+            watchdog.run_watchdog(
+                on_status=lambda txt, st: statuses.append((txt, st)),
+            )
+            self.assertTrue(statuses)
+            self.assertEqual(statuses[-1][1], "stopped")
+        finally:
+            watchdog.load_config = orig_load
+            watchdog.get_running_processes = orig_procs
+
+
 if __name__ == "__main__":
     unittest.main()

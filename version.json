@@ -1,5 +1,5 @@
 {
-  "version": "1.2.7",
-  "notes": "Fix disabling Windows startup when old Admin Task Scheduler entry blocks with Access Denied",
+  "version": "1.2.8",
+  "notes": "Fix WinError 740 app launch fallback, placeholder CompanionApp loop, and guaranteed Stop/status reset",
   "updated_at": "2026-12-20"
 }

@@ -546,14 +546,26 @@ def find_window_by_title(title_exact_or_sub: str, exact: bool = False) -> tuple[
     return None
 
 
+def _spawn_process_or_open(cmd: list[str], cwd: str, fallback_target: Path | str, logger: logging.Logger) -> int | None:
+    """Launch a subprocess, falling back to OS shell open (UAC-capable) on WinError 740 / OSError."""
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd)
+        return proc.pid
+    except OSError as exc:
+        logger.warning(f"Popen gặp lỗi ({exc}), thử mở qua hệ điều hành...")
+        open_path(fallback_target)
+        return None
+
+
 def launch_roblox(cfg: dict, logger: logging.Logger, stop_event: threading.Event | None = None) -> None:
     roblox_exe = (cfg.get("roblox_exe_path") or "").strip()
-    if roblox_exe:
+    is_placeholder = "Path\\To\\" in roblox_exe or "Path/To/" in roblox_exe
+    if roblox_exe and not is_placeholder:
         exe_path = Path(roblox_exe)
         if not exe_path.exists():
-            raise FileNotFoundError(f"Không tìm thấy RobloxPlayerBeta.exe tại: {exe_path}")
+            raise FileNotFoundError(f"Không tìm thấy Roblox tại: {exe_path} (vui lòng chọn lại file/thư mục Roblox trong Cấu hình)")
         logger.info(f"Đang mở trực tiếp Roblox: {exe_path}")
-        subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
+        _spawn_process_or_open([str(exe_path)], str(exe_path.parent), exe_path, logger)
 
         startup_wait = int(cfg.get("roblox_startup_wait_sec", 6))
         logger.info(f"Đợi {startup_wait}s để cửa sổ Roblox hiện lên...")
@@ -649,11 +661,9 @@ def launch_my_app(cfg: dict, logger: logging.Logger) -> int | None:
     logger.info(f"Đang khởi động tool riêng: {app_path}")
 
     if app_path.suffix.lower() == ".py":
-        proc = subprocess.Popen([sys.executable, str(app_path), *args], cwd=cwd)
-        return proc.pid
+        return _spawn_process_or_open([sys.executable, str(app_path), *args], cwd, app_path, logger)
     if app_path.suffix.lower() in (".exe", ".bat", ".cmd", ".sh"):
-        proc = subprocess.Popen([str(app_path), *args], cwd=cwd)
-        return proc.pid
+        return _spawn_process_or_open([str(app_path), *args], cwd, app_path, logger)
 
     # Other file types (.app, .ahk, shortcuts, etc.)
     open_path(app_path)
@@ -1067,219 +1077,227 @@ def run_watchdog(
         return False
 
     local_exe_ver: str | None = None
-    roblox_exe_cfg = (cfg.get("roblox_exe_path") or "").strip()
-    if roblox_exe_cfg:
-        local_exe_ver = get_exe_file_version(roblox_exe_cfg)
-        if local_exe_ver:
-            logger.info(f"Phiên bản file Roblox trên máy: {local_exe_ver}")
+    try:
+        roblox_exe_cfg = (cfg.get("roblox_exe_path") or "").strip()
+        if roblox_exe_cfg:
+            local_exe_ver = get_exe_file_version(roblox_exe_cfg)
+            if local_exe_ver:
+                logger.info(f"Phiên bản file Roblox trên máy: {local_exe_ver}")
 
-    baseline_ver: tuple[str, str] | None = None
-    last_update_check = 0.0
-    last_report_ts = time.time()
-    last_freeze_check = time.time()
-    last_anti_afk = time.time()
-    last_freeze_thumb = None
-    start_ts_local = time.time()
-    if cfg.get("check_roblox_update", True):
-        baseline_ver = fetch_roblox_client_version()
-        last_update_check = time.time()
-        if baseline_ver:
-            logger.info(f"Phiên bản Roblox trên server: {baseline_ver[0]} ({baseline_ver[1]})")
-            if on_version:
-                on_version(local_exe_ver or baseline_ver[0])
-            outdated_msg = is_version_outdated(baseline_ver)
-            if outdated_msg:
-                stop_for_roblox_update(outdated_msg)
-                set_keep_awake(False)
-                return
-        else:
-            logger.warning("Không kiểm tra được phiên bản Roblox lúc khởi động (sẽ thử lại sau).")
+        baseline_ver: tuple[str, str] | None = None
+        last_update_check = 0.0
+        last_report_ts = time.time()
+        last_freeze_check = time.time()
+        last_anti_afk = time.time()
+        last_freeze_thumb = None
+        start_ts_local = time.time()
+        if cfg.get("check_roblox_update", True):
+            baseline_ver = fetch_roblox_client_version()
+            last_update_check = time.time()
+            if baseline_ver:
+                logger.info(f"Phiên bản Roblox trên server: {baseline_ver[0]} ({baseline_ver[1]})")
+                if on_version:
+                    on_version(local_exe_ver or baseline_ver[0])
+                outdated_msg = is_version_outdated(baseline_ver)
+                if outdated_msg:
+                    stop_for_roblox_update(outdated_msg)
+                    return
+            else:
+                logger.warning("Không kiểm tra được phiên bản Roblox lúc khởi động (sẽ thử lại sau).")
 
-    logger.info("=== Roblox Watchdog đã khởi động ===")
-    set_keep_awake(True)
-    set_status("ĐANG GIÁM SÁT", "running")
+        logger.info("=== Roblox Watchdog đã khởi động ===")
+        set_keep_awake(True)
+        set_status("ĐANG GIÁM SÁT", "running")
 
-    if cfg.get("launch_on_start", True):
-        procs = get_running_processes()
-        roblox_up = ROBLOX_PROCESS.lower() in procs
-        roblox_only = is_roblox_only(cfg)
-        app_up = True if roblox_only else bool(app_proc_name and app_proc_name in procs)
-        if not roblox_up or not app_up:
-            logger.info("Roblox hoặc tool riêng chưa chạy -> Tiến hành khởi động ban đầu.")
-            set_status("ĐANG KHỞI ĐỘNG GAME...", "recovering")
-            tracked_app_pid, session_start_ts = recover(
-                cfg, logger, [], tracked_app_pid, stop_event=stop_event
-            )
-            if not (stop_event and stop_event.is_set()):
-                set_status("ĐANG GIÁM SÁT", "running")
-
-    while not (stop_event and stop_event.is_set()):
-        try:
-            cfg = load_config()
-            interval = max(2, int(cfg.get("check_interval_sec", 5)))
-            hang_threshold = max(1, int(cfg.get("hang_threshold_checks", 3)))
-            keywords = cfg.get("error_window_keywords") or []
-            roblox_only = is_roblox_only(cfg)
-            app_proc_name = "" if roblox_only else (cfg.get("my_app_process_name") or "").strip().lower()
-            check_log = bool(cfg.get("check_roblox_disconnect_log", True))
-
+        if cfg.get("launch_on_start", True):
             procs = get_running_processes()
-            windows = enum_visible_windows()
+            roblox_up = ROBLOX_PROCESS.lower() in procs
+            roblox_only = is_roblox_only(cfg)
+            app_up = True if roblox_only else bool(app_proc_name and app_proc_name in procs)
+            if not roblox_up or not app_up:
+                logger.info("Roblox hoặc tool riêng chưa chạy -> Tiến hành khởi động ban đầu.")
+                set_status("ĐANG KHỞI ĐỘNG GAME...", "recovering")
+                tracked_app_pid, session_start_ts = recover(
+                    cfg, logger, [], tracked_app_pid, stop_event=stop_event
+                )
+                if not (stop_event and stop_event.is_set()):
+                    set_status("ĐANG GIÁM SÁT", "running")
 
-            roblox_pids = set(procs.get(ROBLOX_PROCESS.lower(), []))
-            werfault_pids = set(procs.get(WERFAULT_PROCESS.lower(), []))
-            my_app_pids: set[int] = set()
-            if not roblox_only:
-                if tracked_app_pid and any(tracked_app_pid in pids for pids in procs.values()):
-                    my_app_pids.add(tracked_app_pid)
-                if app_proc_name:
-                    my_app_pids.update(procs.get(app_proc_name, []))
+        while not (stop_event and stop_event.is_set()):
+            try:
+                cfg = load_config()
+                interval = max(2, int(cfg.get("check_interval_sec", 5)))
+                hang_threshold = max(1, int(cfg.get("hang_threshold_checks", 3)))
+                keywords = cfg.get("error_window_keywords") or []
+                roblox_only = is_roblox_only(cfg)
+                app_proc_name = "" if roblox_only else (cfg.get("my_app_process_name") or "").strip().lower()
+                check_log = bool(cfg.get("check_roblox_disconnect_log", True))
 
-            if on_proc_state:
-                on_proc_state(bool(roblox_pids), None if roblox_only else bool(my_app_pids))
+                procs = get_running_processes()
+                windows = enum_visible_windows()
 
-            if force_recover_event and force_recover_event.is_set():
-                force_recover_event.clear()
-                logger.info("Người dùng yêu cầu khôi phục thủ công.")
-                if do_recover([], "Manual recovery", windows):
-                    break
-                continue
+                roblox_pids = set(procs.get(ROBLOX_PROCESS.lower(), []))
+                werfault_pids = set(procs.get(WERFAULT_PROCESS.lower(), []))
+                my_app_pids: set[int] = set()
+                if not roblox_only:
+                    if tracked_app_pid and any(tracked_app_pid in pids for pids in procs.values()):
+                        my_app_pids.add(tracked_app_pid)
+                    if app_proc_name:
+                        my_app_pids.update(procs.get(app_proc_name, []))
 
-            # 0. Check for Roblox client update
-            if cfg.get("check_roblox_update", True):
-                upd_interval = max(10, int(cfg.get("update_check_interval_sec", 60)))
-                if time.time() - last_update_check >= upd_interval:
-                    last_update_check = time.time()
-                    latest_ver = fetch_roblox_client_version()
-                    if latest_ver:
-                        outdated_msg = is_version_outdated(latest_ver)
-                        if outdated_msg:
-                            stop_for_roblox_update(outdated_msg)
-                            break
-                        if baseline_ver is None:
-                            baseline_ver = latest_ver
-                            logger.info(f"Đã ghi nhận phiên bản Roblox: {baseline_ver[0]} ({baseline_ver[1]})")
-                            if on_version:
-                                on_version(local_exe_ver or baseline_ver[0])
+                if on_proc_state:
+                    on_proc_state(bool(roblox_pids), None if roblox_only else bool(my_app_pids))
 
-            # 1. Check for error/crash boxes
-            error_windows = find_error_windows(windows, keywords, werfault_pids, my_app_pids)
-            if error_windows:
-                logger.warning(f"Phát hiện hộp thoại lỗi ({len(error_windows)} cửa sổ). Khởi động lại toàn bộ...")
-                if do_recover(error_windows, f"Error window: {[t for _, _, t in error_windows]}", windows):
-                    break
-                continue
+                if force_recover_event and force_recover_event.is_set():
+                    force_recover_event.clear()
+                    logger.info("Người dùng yêu cầu khôi phục thủ công.")
+                    if do_recover([], "Manual recovery", windows):
+                        break
+                    continue
 
-            # 2. Check if Roblox crashed/closed
-            if not roblox_pids:
-                logger.warning("Không thấy RobloxPlayerBeta.exe đang chạy. Khởi động lại...")
-                if do_recover([], "Roblox process missing", windows):
-                    break
-                continue
+                # 0. Check for Roblox client update
+                if cfg.get("check_roblox_update", True):
+                    upd_interval = max(10, int(cfg.get("update_check_interval_sec", 60)))
+                    if time.time() - last_update_check >= upd_interval:
+                        last_update_check = time.time()
+                        latest_ver = fetch_roblox_client_version()
+                        if latest_ver:
+                            outdated_msg = is_version_outdated(latest_ver)
+                            if outdated_msg:
+                                stop_for_roblox_update(outdated_msg)
+                                break
+                            if baseline_ver is None:
+                                baseline_ver = latest_ver
+                                logger.info(f"Đã ghi nhận phiên bản Roblox: {baseline_ver[0]} ({baseline_ver[1]})")
+                                if on_version:
+                                    on_version(local_exe_ver or baseline_ver[0])
 
-            # 3. Check if companion app crashed/closed (only when not in Roblox-only mode)
-            if not roblox_only and not my_app_pids and (cfg.get("my_app_path") or "").strip():
-                if "Path\\To\\YourTool" not in cfg.get("my_app_path", ""):
+                # 1. Check for error/crash boxes
+                error_windows = find_error_windows(windows, keywords, werfault_pids, my_app_pids)
+                if error_windows:
+                    logger.warning(f"Phát hiện hộp thoại lỗi ({len(error_windows)} cửa sổ). Khởi động lại toàn bộ...")
+                    if do_recover(error_windows, f"Error window: {[t for _, _, t in error_windows]}", windows):
+                        break
+                    continue
+
+                # 2. Check if Roblox crashed/closed
+                if not roblox_pids:
+                    logger.warning("Không thấy RobloxPlayerBeta.exe đang chạy. Khởi động lại...")
+                    if do_recover([], "Roblox process missing", windows):
+                        break
+                    continue
+
+                # 3. Check if companion app crashed/closed (only when configured & not Roblox-only)
+                app_cfg_path = (cfg.get("my_app_path") or "").strip()
+                if (
+                    not roblox_only
+                    and not my_app_pids
+                    and app_cfg_path
+                    and "Path\\To\\" not in app_cfg_path
+                    and "Path/To/" not in app_cfg_path
+                    and "CompanionApp.exe" not in app_cfg_path
+                ):
                     logger.warning("Tool riêng đã bị tắt/crash. Khởi động lại toàn bộ...")
                     if do_recover([], "My app process missing", windows):
                         break
                     continue
 
-            # 4. Check if Roblox or user's app is hung (Not Responding)
-            hung_detected = False
-            hung_title = ""
-            for hwnd, pid, title in windows:
-                if pid in roblox_pids or pid in my_app_pids:
-                    if is_window_hung(hwnd):
-                        hung_detected = True
-                        hung_title = title or str(pid)
-                        logger.warning(f"Cửa sổ '{hung_title}' đang bị đơ (Not Responding)...")
-                        break
+                # 4. Check if Roblox or user's app is hung (Not Responding)
+                hung_detected = False
+                hung_title = ""
+                for hwnd, pid, title in windows:
+                    if pid in roblox_pids or pid in my_app_pids:
+                        if is_window_hung(hwnd):
+                            hung_detected = True
+                            hung_title = title or str(pid)
+                            logger.warning(f"Cửa sổ '{hung_title}' đang bị đơ (Not Responding)...")
+                            break
 
-            if hung_detected:
-                hang_counter += 1
-                if hang_counter >= hang_threshold:
-                    logger.warning(f"Đơ liên tiếp {hang_counter} lần. Tiến hành ép tắt và mở lại...")
-                    if do_recover([], f"Window hung: {hung_title}", windows):
-                        break
-                    continue
-            else:
-                hang_counter = 0
-
-            # 5. Check Roblox logs for outdated (Error 280) or disconnect
-            if check_log:
-                marker = check_roblox_log_disconnect(session_start_ts)
-                if marker:
-                    if marker.startswith("OUTDATED:"):
-                        stop_for_roblox_update(
-                            f"🚨 PHÁT HIỆN LỖI PHIÊN BẢN CŨ TRONG LOG ({marker.replace('OUTDATED:', '')}). "
-                            f"Đã ép tắt Roblox & Tool và dừng Watchdog!"
-                        )
-                        break
-                    logger.warning(f"Phát hiện Roblox bị ngắt kết nối trong log ('{marker}'). Rejoin...")
-                    if do_recover([], f"Roblox log disconnect: {marker}", windows):
-                        break
-                    continue
-
-            # 6. Visual Freeze Detector (only checks when Roblox is the active foreground window)
-            freeze_mins = int(cfg.get("freeze_detect_mins", 0))
-            if freeze_mins > 0 and (time.time() - last_freeze_check >= freeze_mins * 60):
-                last_freeze_check = time.time()
-                if get_foreground_pid() not in roblox_pids:
-                    # User is tabbed into another app -> skip freeze check and reset baseline
-                    last_freeze_thumb = None
+                if hung_detected:
+                    hang_counter += 1
+                    if hang_counter >= hang_threshold:
+                        logger.warning(f"Đơ liên tiếp {hang_counter} lần. Tiến hành ép tắt và mở lại...")
+                        if do_recover([], f"Window hung: {hung_title}", windows):
+                            break
+                        continue
                 else:
-                    thumb = capture_screen_thumbnail()
-                    if thumb is not None and last_freeze_thumb is not None:
-                        import numpy as np
-                        diff = float(np.mean(np.abs(thumb - last_freeze_thumb)))
-                        if diff < 1.2:
-                            logger.warning(f"Phát hiện kẹt khung hình suốt {freeze_mins} phút (diff={diff:.2f}). Khôi phục...")
-                            if do_recover([], f"Visual freeze ({freeze_mins}m, diff={diff:.2f})", windows):
-                                break
-                            continue
-                    last_freeze_thumb = thumb
+                    hang_counter = 0
 
-            # 7. Anti-AFK gentle Space tap (optional: anti_afk_mins > 0, only when Roblox is foreground)
-            anti_afk_mins = int(cfg.get("anti_afk_mins", 0))
-            if anti_afk_mins > 0 and (time.time() - last_anti_afk >= anti_afk_mins * 60):
-                last_anti_afk = time.time()
-                if get_foreground_pid() in roblox_pids:
-                    press_key("space")
-                    logger.info(f"🕹️ Anti-AFK ({anti_afk_mins}p): Đã nhấn phím Space giữ kết nối.")
+                # 5. Check Roblox logs for outdated (Error 280) or disconnect
+                if check_log:
+                    marker = check_roblox_log_disconnect(session_start_ts)
+                    if marker:
+                        if marker.startswith("OUTDATED:"):
+                            stop_for_roblox_update(
+                                f"🚨 PHÁT HIỆN LỖI PHIÊN BẢN CŨ TRONG LOG ({marker.replace('OUTDATED:', '')}). "
+                                f"Đã ép tắt Roblox & Tool và dừng Watchdog!"
+                            )
+                            break
+                        logger.warning(f"Phát hiện Roblox bị ngắt kết nối trong log ('{marker}'). Rejoin...")
+                        if do_recover([], f"Roblox log disconnect: {marker}", windows):
+                            break
+                        continue
 
-            # 8. Periodic Auto-Report to Discord Webhook (optional: periodic_report_mins > 0)
-            report_mins = int(cfg.get("periodic_report_mins", 0))
-            webhook_url = (cfg.get("discord_webhook_url") or "").strip()
-            if report_mins > 0 and webhook_url and (time.time() - last_report_ts >= report_mins * 60):
-                last_report_ts = time.time()
-                elapsed = int(time.time() - start_ts_local)
-                h, rem = divmod(elapsed, 3600)
-                m, s = divmod(rem, 60)
-                rep_png = capture_evidence("Periodic report", windows, logger)
-                tool_stat = "⚪ Bỏ qua" if roblox_only else ("🟢 Bật" if my_app_pids else "🔴 Tắt")
-                send_discord_webhook(
-                    webhook_url,
-                    f"📊 **Báo cáo định kỳ Roblox Watchdog**\n"
-                    f"• Uptime: `{h:02d}:{m:02d}:{s:02d}` | Roblox: `🟢 Bật` | Tool: `{tool_stat}`",
-                    logger,
-                    image_path=rep_png,
-                )
+                # 6. Visual Freeze Detector (only checks when Roblox is the active foreground window)
+                freeze_mins = int(cfg.get("freeze_detect_mins", 0))
+                if freeze_mins > 0 and (time.time() - last_freeze_check >= freeze_mins * 60):
+                    last_freeze_check = time.time()
+                    if get_foreground_pid() not in roblox_pids:
+                        last_freeze_thumb = None
+                    else:
+                        thumb = capture_screen_thumbnail()
+                        if thumb is not None and last_freeze_thumb is not None:
+                            import numpy as np
+                            diff = float(np.mean(np.abs(thumb - last_freeze_thumb)))
+                            if diff < 1.2:
+                                logger.warning(f"Phát hiện kẹt khung hình suốt {freeze_mins} phút (diff={diff:.2f}). Khôi phục...")
+                                if do_recover([], f"Visual freeze ({freeze_mins}m, diff={diff:.2f})", windows):
+                                    break
+                                continue
+                        last_freeze_thumb = thumb
 
-            if _interruptible_sleep(interval, stop_event):
+                # 7. Anti-AFK gentle Space tap (optional: anti_afk_mins > 0, only when Roblox is foreground)
+                anti_afk_mins = int(cfg.get("anti_afk_mins", 0))
+                if anti_afk_mins > 0 and (time.time() - last_anti_afk >= anti_afk_mins * 60):
+                    last_anti_afk = time.time()
+                    if get_foreground_pid() in roblox_pids:
+                        press_key("space")
+                        logger.info(f"🕹️ Anti-AFK ({anti_afk_mins}p): Đã nhấn phím Space giữ kết nối.")
+
+                # 8. Periodic Auto-Report to Discord Webhook (optional: periodic_report_mins > 0)
+                report_mins = int(cfg.get("periodic_report_mins", 0))
+                webhook_url = (cfg.get("discord_webhook_url") or "").strip()
+                if report_mins > 0 and webhook_url and (time.time() - last_report_ts >= report_mins * 60):
+                    last_report_ts = time.time()
+                    elapsed = int(time.time() - start_ts_local)
+                    h, rem = divmod(elapsed, 3600)
+                    m, s = divmod(rem, 60)
+                    rep_png = capture_evidence("Periodic report", windows, logger)
+                    tool_stat = "⚪ Bỏ qua" if roblox_only else ("🟢 Bật" if my_app_pids else "🔴 Tắt")
+                    send_discord_webhook(
+                        webhook_url,
+                        f"📊 **Báo cáo định kỳ Roblox Watchdog**\n"
+                        f"• Uptime: `{h:02d}:{m:02d}:{s:02d}` | Roblox: `🟢 Bật` | Tool: `{tool_stat}`",
+                        logger,
+                        image_path=rep_png,
+                    )
+
+                if _interruptible_sleep(interval, stop_event):
+                    break
+
+            except KeyboardInterrupt:
+                logger.info("Đã dừng Watchdog theo yêu cầu người dùng.")
                 break
-
-        except KeyboardInterrupt:
-            logger.info("Đã dừng Watchdog theo yêu cầu người dùng.")
-            break
-        except Exception as exc:
-            logger.error(f"Lỗi trong vòng lặp Watchdog: {exc}")
-            if _interruptible_sleep(interval, stop_event):
-                break
-
-    set_keep_awake(False)
-    set_status("ĐÃ DỪNG", "stopped")
-    logger.info("=== Roblox Watchdog đã dừng ===")
+            except Exception as exc:
+                logger.error(f"Lỗi trong vòng lặp Watchdog: {exc}")
+                if _interruptible_sleep(interval, stop_event):
+                    break
+    except Exception as exc:
+        logger.error(f"❌ Watchdog dừng do lỗi cấu hình/khởi chạy: {exc}")
+    finally:
+        set_keep_awake(False)
+        set_status("ĐÃ DỪNG", "stopped")
+        logger.info("=== Roblox Watchdog đã dừng ===")
 
 
 def main() -> None:

@@ -2176,8 +2176,15 @@ class WatchdogGUI:
         fg, bg, lbl_txt = color_map.get(state, (MUTED, INPUT_BG, f"● {text}"))
         self.status_lbl.configure(text=lbl_txt, text_color=fg, fg_color=bg)
         if state == "stopped":
-            self.toggle_btn.configure(text=i18n.t("btn_start", self.lang), fg_color=GREEN, hover_color=GREEN_HOVER, text_color="#052e16")
+            self.toggle_btn.configure(
+                text=i18n.t("btn_start", self.lang),
+                state="normal",
+                fg_color=GREEN,
+                hover_color=GREEN_HOVER,
+                text_color="#052e16",
+            )
             self.recover_btn.configure(state="disabled")
+            self.start_ts = None
 
     def _inc_recovery(self) -> None:
         self.recovery_count += 1
